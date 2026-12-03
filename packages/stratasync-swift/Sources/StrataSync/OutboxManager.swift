@@ -102,8 +102,12 @@ final class OutboxManager {
     // MARK: - Queue & Batch
 
     private func queueTransaction(_ tx: Transaction) async throws {
+        let version = lifecycleVersion
         // Persist to storage
         try await storage.addToOutbox(tx)
+        // A reset during the write abandoned this session. The durable row
+        // replays in the next one; it must not join the new session's batch.
+        guard lifecycleVersion == version else { return }
 
         // Add to pending batch
         pendingBatch.append(tx)
@@ -221,31 +225,38 @@ final class OutboxManager {
                 t.state = .sent
             }
         }
+        guard lifecycleVersion == version else { return true }
 
         do {
             let txBatch = TransactionBatch(batchId: batch.map(\.clientTxId).joined(separator: ","), transactions: batch, createdAt: runtime.now())
             let result = try await transport.mutate(batch: txBatch)
             guard lifecycleVersion == version else { return true }
             try validateMutateResult(batch, result)
-            try await handleMutateResult(batch, result)
+            try await handleMutateResult(batch, result, lifecycleVersion: version)
+            guard lifecycleVersion == version else { return true }
             consecutiveSendFailures = 0
             retryTask?.cancel()
             retryTask = nil
             return true
         } catch {
             guard lifecycleVersion == version else { return true }
-            await handleSendFailure(batch, error: error)
+            await handleSendFailure(batch, error: error, lifecycleVersion: version)
             return false
         }
     }
 
-    private func handleSendFailure(_ batch: [Transaction], error: Error) async {
+    private func handleSendFailure(
+        _ batch: [Transaction],
+        error: Error,
+        lifecycleVersion version: Int
+    ) async {
         let offline = isOfflineSyncError(error)
         let cancelledForBoundary = error is CancellationError
             || (error as? URLError)?.code == .cancelled
         var requeued: [Transaction] = []
 
         for var tx in batch {
+            guard lifecycleVersion == version else { return }
             // No send-path failure (transport 5xx, missing token, malformed
             // response, offline) is ever a rejection: rejection is reserved for
             // an explicit per-transaction server `success=false` in
@@ -278,6 +289,7 @@ final class OutboxManager {
             requeued.append(tx)
         }
 
+        guard lifecycleVersion == version else { return }
         // Preserve original ordering: re-queued transactions go back in front
         // of anything queued while this send was in flight.
         pendingBatch.insert(contentsOf: requeued, at: 0)
@@ -301,8 +313,13 @@ final class OutboxManager {
         }
     }
 
-    private func handleMutateResult(_ transactions: [Transaction], _ result: MutateResult) async throws {
+    private func handleMutateResult(
+        _ transactions: [Transaction],
+        _ result: MutateResult,
+        lifecycleVersion version: Int
+    ) async throws {
         for txResult in result.results {
+            guard lifecycleVersion == version else { return }
             if txResult.success {
                 // Prefer the per-transaction syncId, falling back to the
                 // batch's cursor. A success carrying neither is durably done
@@ -327,6 +344,7 @@ final class OutboxManager {
                     t.state = .failed
                     t.lastError = txResult.error
                 }
+                guard lifecycleVersion == version else { return }
                 if var tx = transactions.first(where: { $0.clientTxId == txResult.clientTxId }) {
                     tx.state = .failed
                     tx.lastError = txResult.error
@@ -338,12 +356,15 @@ final class OutboxManager {
         // Deduped historical txs often owe a sync id the engine has already
         // applied. Clear them now so reconnect cannot bounce them back to
         // queued and resend forever.
+        guard lifecycleVersion == version else { return }
         let knownCursor = syncCursorProvider?() ?? zeroSyncId
         if isSyncIdGreaterThan(knownCursor, zeroSyncId) {
             _ = try? await completeUpToSyncId(knownCursor)
         }
 
+        guard lifecycleVersion == version else { return }
         let pendingCount = await getPendingCount()
+        guard lifecycleVersion == version else { return }
         await onPendingCountChange?(pendingCount)
     }
 
@@ -396,32 +417,40 @@ final class OutboxManager {
         }
 
         isProcessingPending = true
+        let version = lifecycleVersion
         defer {
-            isProcessingPending = false
-            let waiters = processWaiters
-            processWaiters.removeAll()
-            for waiter in waiters {
-                waiter.resume()
+            // A reset already released this call's waiters, and a new
+            // session's replay may own the flag by now.
+            if lifecycleVersion == version {
+                isProcessingPending = false
+                let waiters = processWaiters
+                processWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
             }
         }
 
-        await doProcessPendingTransactions()
+        await doProcessPendingTransactions(lifecycleVersion: version)
     }
 
-    private func doProcessPendingTransactions() async {
+    private func doProcessPendingTransactions(lifecycleVersion version: Int) async {
         // Cancel a delayed flush; wait for any in-flight send to finish so we
         // never snapshot `.sent` mid-mutate and clobber a just-written
         // `awaitingSync` (TS `flushPendingBatchNow` + `waitForInflightSends`).
         batchTask?.cancel()
         batchTask = nil
         await waitForInflightFlush()
+        guard lifecycleVersion == version else { return }
 
         let outbox = await storage.getOutbox()
+        guard lifecycleVersion == version else { return }
 
         // Reset sent -> queued only when the row is still `.sent`. A mutate
         // that finished while we awaited flush must not be clobbered back to
         // queued (that was the dedup-storm race).
         for tx in outbox where tx.state == .sent {
+            guard lifecycleVersion == version else { return }
             try? await storage.updateOutboxTransaction(clientTxId: tx.clientTxId) { t in
                 guard t.state == .sent else { return }
                 t.state = .queued
@@ -429,8 +458,10 @@ final class OutboxManager {
         }
 
         let pending = (await storage.getOutbox()).filter { $0.state == .queued }
+        guard lifecycleVersion == version else { return }
         guard !pending.isEmpty else {
             let pendingCount = await getPendingCount()
+            guard lifecycleVersion == version else { return }
             await onPendingCountChange?(pendingCount)
             return
         }
@@ -449,6 +480,7 @@ final class OutboxManager {
         batchTask = Task { [weak self] in await self?.flushBatch() }
 
         let pendingCount = await getPendingCount()
+        guard lifecycleVersion == version else { return }
         await onPendingCountChange?(pendingCount)
     }
 
@@ -474,20 +506,19 @@ final class OutboxManager {
         return outbox.filter { $0.state != .completed && $0.state != .failed }.count
     }
 
+    /// Ends the current outbox session without waiting on the network.
+    /// Everything that touches in-memory state happens before the first
+    /// await, and every abandoned flush, replay or enqueue checks
+    /// `lifecycleVersion` after each await, so none of them can block this
+    /// reset or act on the next session. Durable rows stay in the account's
+    /// outbox for its next `processPendingTransactions`.
     func resetForAccountBoundary() async {
         lifecycleVersion += 1
 
-        let activeBatchTask = batchTask
         batchTask?.cancel()
         batchTask = nil
         retryTask?.cancel()
         retryTask = nil
-
-        // Abandon any in-flight flush without awaiting the network call. The
-        // bumped lifecycleVersion makes its mutate result a no-op; durable
-        // rows remain for the next `processPendingTransactions`. Release the
-        // waiters before awaiting the batch task: that task may itself be a
-        // flush waiter, and the abandoned owner never resumes it.
         isFlushing = false
         resumeFlushWaiters()
         isProcessingPending = false
@@ -496,19 +527,14 @@ final class OutboxManager {
         for waiter in processWaitersPending {
             waiter.resume()
         }
-        await activeBatchTask?.value
-
-        // A cancelled in-flight send may have requeued its batch while the
-        // reset awaited it. Drop only that in-memory copy; the durable rows
-        // remain in the account's outbox for its next session.
         pendingBatch.removeAll()
-        retryTask?.cancel()
-        retryTask = nil
         consecutiveSendFailures = 0
 
         // Park abandoned `.sent` rows back at `.queued` so the next session
         // does not need crash-recovery to unstick them.
+        let version = lifecycleVersion
         for tx in await storage.getOutbox() where tx.state == .sent {
+            guard lifecycleVersion == version else { return }
             try? await storage.updateOutboxTransaction(clientTxId: tx.clientTxId) { t in
                 guard t.state == .sent else { return }
                 t.state = .queued
