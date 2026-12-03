@@ -137,9 +137,13 @@ final class OutboxManager {
     /// storage state transitions.
     func flushBatch() async {
         if isFlushing {
+            let version = lifecycleVersion
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 flushWaiters.append(continuation)
             }
+            // An account-boundary reset released this waiter. The pending
+            // batch belongs to the abandoned session, so do not drain it.
+            guard lifecycleVersion == version else { return }
             // The owner may have finished without draining work that landed
             // while we waited. Re-enter only when the owner left success-path
             // work — never after a transport failure (retry backoff owns that).
@@ -478,11 +482,12 @@ final class OutboxManager {
         batchTask = nil
         retryTask?.cancel()
         retryTask = nil
-        await activeBatchTask?.value
 
         // Abandon any in-flight flush without awaiting the network call. The
         // bumped lifecycleVersion makes its mutate result a no-op; durable
-        // rows remain for the next `processPendingTransactions`.
+        // rows remain for the next `processPendingTransactions`. Release the
+        // waiters before awaiting the batch task: that task may itself be a
+        // flush waiter, and the abandoned owner never resumes it.
         isFlushing = false
         resumeFlushWaiters()
         isProcessingPending = false
@@ -491,6 +496,7 @@ final class OutboxManager {
         for waiter in processWaitersPending {
             waiter.resume()
         }
+        await activeBatchTask?.value
 
         // A cancelled in-flight send may have requeued its batch while the
         // reset awaited it. Drop only that in-memory copy; the durable rows
