@@ -226,6 +226,11 @@ final class SyncOrchestrator {
         if let bootstrapReason {
             onEvent?(.bootstrapStarted(reason: bootstrapReason))
         }
+        // Held from fetch through the local commit, so backgrounding the app
+        // mid-download does not discard it (see ``SyncBackgroundActivity``).
+        let backgroundActivity = bootstrapReason.map {
+            runtime.beginBackgroundActivity("StrataSync \($0.rawValue) bootstrap")
+        }
 
         do {
             if bootstrapReason != nil {
@@ -282,11 +287,13 @@ final class SyncOrchestrator {
                 }
             }
         } catch {
+            backgroundActivity?.end()
             if let bootstrapReason {
                 onEvent?(.bootstrapFailed(reason: bootstrapReason, error: error))
             }
             throw error
         }
+        backgroundActivity?.end()
         if let bootstrapReason, let fetchedBootstrap {
             onEvent?(.bootstrapFinished(
                 reason: bootstrapReason,
