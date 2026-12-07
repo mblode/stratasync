@@ -20,6 +20,28 @@ Cached rows stay visible through every re-bootstrap the client has no revocation
 
 Tests bundle a byte-exact resource copy of `packages/conformance/corpus`. `npm run native:corpus:check` compares it with canonical source, including file inventory. Refresh with `npm run native:corpus:sync`; never hand-edit that copy.
 
+## Staged local hydration
+
+A large local store takes a while to load into memory, and nothing shows until it has. A host can name a smaller first pass, such as open tasks and their projects, so those rows show while the rest loads:
+
+```swift
+engine.firstPass = SyncFirstPass([
+    "Workspace": .all,
+    "Project": .whereNull(["archivedAt"]),
+    "Task": .whereNull(["completedAt", "archivedAt"]),
+])
+```
+
+Set it before `resetForAccount`. The engine loads the listed rows, replays pending outbox work on them, and sets `isFirstPassReady`. Then it loads the whole store and replays the outbox again before it sets `isLocalDataReady`. Models the first pass leaves out stay empty until then. `onEvent` reports `localHydration` with outcome `firstPass` after the first pass and `storage` after the full load.
+
+- `isLocalDataReady` keeps its meaning. It still gates writes and the transport. Writes made between the two passes throw `SyncEngineError.localDataLoading`, so render from `isFirstPassReady` and keep editing behind `isLocalDataReady`.
+- `.whereNull` matches rows whose listed top-level fields are missing or null. `SQLiteStorage` filters in SQL with `json_extract`. Other adapters get a default that loads every row and filters in memory. A storage wrapper should forward `getAll(modelName:whereNull:)` to the adapter it wraps, or it falls back to that default.
+- An account switch or reset during the full load cancels it and leaves no rows from the earlier account in memory.
+- A quarantined store hydrates nothing, as before, and sets neither flag.
+- With `firstPass` nil, hydration is a single pass, as before.
+
+On a Linux release build with 6,000 tasks, the first rows showed after 23 ms against 218 ms for a single pass. `isLocalDataReady` arrived at about the same time either way.
+
 ## Done Bear consumer
 
 Done Bear consumes `https://github.com/mblode/stratasync.git` directly through SwiftPM, initially pinned to `45f373600943899af26150a21fcd1c1d92bceaa6`. Its local SDK snapshot and refresh tooling have been removed.

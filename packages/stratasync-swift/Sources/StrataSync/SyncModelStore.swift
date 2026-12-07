@@ -127,6 +127,32 @@ public final class SyncModelStore {
         return records
     }
 
+    /// The persisted rows a ``SyncFirstPass`` selects, for registered models.
+    func persistedRecords(
+        in storage: StorageAdapter,
+        firstPass: SyncFirstPass
+    ) async throws -> [StoredModelRecord] {
+        var records: [StoredModelRecord] = []
+        for modelName in supportedModelNames {
+            let items: [[String: Any]]
+            switch firstPass.models[modelName] {
+            case nil:
+                continue
+            case .all:
+                items = await storage.getAll(modelName: modelName)
+            case .whereNull(let fields):
+                items = await storage.getAll(modelName: modelName, whereNull: fields)
+            }
+            for item in items {
+                guard let id = item["id"] as? String else {
+                    throw SyncModelStoreError.missingModelId(modelName: modelName)
+                }
+                records.append(StoredModelRecord(modelName: modelName, id: id, data: item))
+            }
+        }
+        return records
+    }
+
     public func applyPendingOutbox(_ outbox: [Transaction]) {
         for tx in outbox where tx.state != .completed && tx.state != .failed {
             switch tx.action {
@@ -191,15 +217,28 @@ public final class SyncModelStore {
         replaying pending: [Transaction] = [],
         where shouldReplay: (Transaction) -> Bool = { _ in true }
     ) throws {
+        // Decode once, before anything is cleared: a bad row throws with the
+        // store untouched, and the swap below only inserts. Decoding is most
+        // of a hydration's cost, so it must not run twice per row.
+        var decoded: [(map: AnyIdentityMap, id: String, value: Any)] = []
+        decoded.reserveCapacity(records.count)
         for record in records {
-            try validate(modelName: record.modelName, data: record.data)
+            guard let map = maps[record.modelName] else { continue }
+            do {
+                decoded.append((map, record.id, try map.decodeDictionary(record.data)))
+            } catch {
+                throw SyncModelStoreError.invalidModel(
+                    modelName: record.modelName,
+                    modelId: record.data["id"] as? String,
+                    underlying: error
+                )
+            }
         }
 
-        try batchAll {
+        batchAll {
             clearAll()
-            for record in records {
-                guard let map = maps[record.modelName] else { continue }
-                try map.setFromDictionary(record.id, data: record.data)
+            for row in decoded {
+                row.map.setDecoded(row.id, row.value)
             }
             applyPendingOutbox(pending.filter(shouldReplay))
         }

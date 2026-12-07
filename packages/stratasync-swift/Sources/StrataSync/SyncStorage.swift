@@ -17,6 +17,11 @@ public protocol StorageAdapter {
     func close() async throws
     func get(modelName: String, id: String) async -> [String: Any]?
     func getAll(modelName: String) async -> [[String: Any]]
+    /// Rows of `modelName` whose top-level `fields` are all absent or null.
+    /// The default reads every row and filters in memory; ``SQLiteStorage``
+    /// filters in SQL so the rows it skips are never parsed. A wrapping
+    /// adapter should forward this to the adapter it wraps.
+    func getAll(modelName: String, whereNull fields: [String]) async -> [[String: Any]]
     func put(modelName: String, id: String, data: [String: Any]) async throws
     func delete(modelName: String, id: String) async throws
     func writeBatch(_ ops: [BatchOperation]) async throws
@@ -47,6 +52,14 @@ public struct LegacyDatabaseOwnershipRule: Sendable {
     public init(modelName: String, accountIdField: String) {
         self.modelName = modelName
         self.accountIdField = accountIdField
+    }
+}
+
+extension StorageAdapter {
+    public func getAll(modelName: String, whereNull fields: [String]) async -> [[String: Any]] {
+        await getAll(modelName: modelName).filter { row in
+            fields.allSatisfy { row[$0] == nil || row[$0] is NSNull }
+        }
     }
 }
 
@@ -238,6 +251,50 @@ public actor SQLiteStorage: AccountScopedStorageAdapter {
             guard let dataPtr = sqlite3_column_text(stmt, 0) else { continue }
             let jsonString = String(cString: dataPtr)
             if let dict = deserializeJSON(jsonString) {
+                results.append(dict)
+            }
+        }
+        return results
+    }
+
+    public func getAll(modelName: String, whereNull fields: [String]) async -> [[String: Any]] {
+        guard let db else { return [] }
+        // A field becomes a bound JSON path, never SQL text. Names a quoted
+        // path cannot carry fall back to the in-memory filter.
+        let isPlainName = { (field: String) in
+            !field.isEmpty && field.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+        }
+        guard fields.allSatisfy(isPlainName) else {
+            return await getAll(modelName: modelName).filter { row in
+                fields.allSatisfy { row[$0] == nil || row[$0] is NSNull }
+            }
+        }
+
+        let conditions = fields.map { _ in " AND json_extract(data, ?) IS NULL" }.joined()
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT data FROM models WHERE model_name = ?\(conditions)",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK else {
+            // No JSON1 in this SQLite build.
+            return await getAll(modelName: modelName).filter { row in
+                fields.allSatisfy { row[$0] == nil || row[$0] is NSNull }
+            }
+        }
+
+        sqlite3_bind_text(stmt, 1, modelName, -1, SQLITE_TRANSIENT)
+        for (index, field) in fields.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 2), "$.\"\(field)\"", -1, SQLITE_TRANSIENT)
+        }
+
+        var results: [[String: Any]] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let dataPtr = sqlite3_column_text(stmt, 0) else { continue }
+            if let dict = deserializeJSON(String(cString: dataPtr)) {
                 results.append(dict)
             }
         }

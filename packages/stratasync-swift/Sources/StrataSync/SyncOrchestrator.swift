@@ -399,7 +399,15 @@ final class SyncOrchestrator {
 
     /// Opens and hydrates the already-selected account without starting any
     /// network work. This makes an offline account switch immediately useful.
-    func hydrateSelectedAccount() async throws -> (meta: StorageMeta, pendingCount: Int) {
+    ///
+    /// With a `firstPass`, its rows are swapped in first and `onFirstPass`
+    /// runs, then the whole store loads as it would without one. The caller's
+    /// task being cancelled between the two (an account switch) stops the
+    /// full load before it touches the store.
+    func hydrateSelectedAccount(
+        firstPass: SyncFirstPass? = nil,
+        onFirstPass: () -> Void = {}
+    ) async throws -> (meta: StorageMeta, pendingCount: Int) {
         try await storage.open()
         let meta = await storage.getMeta()
         loadMetadata(meta)
@@ -409,11 +417,39 @@ final class SyncOrchestrator {
             // bootstrap completes instead of flashing revoked rows on launch.
             modelStore.clearAll()
             onEvent?(.localHydration(outcome: .quarantined, rowCount: 0))
+        } else if let firstPass, !firstPass.models.isEmpty {
+            let firstRows = try await hydrateFirstPass(firstPass)
+            onEvent?(.localHydration(outcome: .firstPass, rowCount: firstRows))
+            onFirstPass()
+            let records = try await modelStore.persistedRecords(in: storage)
+            let pending = await storage.getOutbox()
+            try Task.checkCancellation()
+            try modelStore.replaceAll(
+                with: records,
+                replaying: pending,
+                where: shouldReplayPendingTransaction
+            )
+            onEvent?(.localHydration(outcome: .storage, rowCount: records.count))
         } else {
             let rowCount = try await hydrateFromStorageReplayingPendingWork()
             onEvent?(.localHydration(outcome: .storage, rowCount: rowCount))
         }
         return (meta, await outboxManager.getPendingCount())
+    }
+
+    /// Swaps in the first-pass rows with the whole outbox replayed over them.
+    /// A change to a row still on disk finds nothing to change and is a no-op
+    /// here; the full load replays it again over every row.
+    private func hydrateFirstPass(_ firstPass: SyncFirstPass) async throws -> Int {
+        let records = try await modelStore.persistedRecords(in: storage, firstPass: firstPass)
+        let pending = await storage.getOutbox()
+        try Task.checkCancellation()
+        try modelStore.replaceAll(
+            with: records,
+            replaying: pending,
+            where: shouldReplayPendingTransaction
+        )
+        return records.count
     }
 
     private struct BootstrapSnapshot {

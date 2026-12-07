@@ -8,7 +8,15 @@ public final class SyncEngine {
     public private(set) var lastSyncId: SyncId = zeroSyncId
     public private(set) var lastError: Error?
     public private(set) var pendingCount: Int = 0
-    public private(set) var isLocalDataReady = false
+    /// The whole local store is loaded and pending work replayed. Writes and
+    /// the network wait for it.
+    public private(set) var isLocalDataReady = false {
+        didSet { if isLocalDataReady { isFirstPassReady = true } }
+    }
+    /// The ``firstPass`` rows are in the store, so a host can render them while
+    /// the rest load. True whenever ``isLocalDataReady`` is; false while a
+    /// quarantine hides the store or no account is loaded.
+    public private(set) var isFirstPassReady = false
     public private(set) var boundAccountId: String?
 
     public var syncStatus: SyncStatus {
@@ -40,6 +48,16 @@ public final class SyncEngine {
     /// switch over them with a `default` branch.
     @ObservationIgnored
     public var onEvent: ((SyncClientEvent) -> Void)?
+
+    /// Rows to load before the rest of the store when an account's local
+    /// database opens. `nil` loads everything in one pass. Set it before
+    /// ``ensureAccountReady(_:groups:)`` or ``resetForAccount(_:)``.
+    @ObservationIgnored
+    public var firstPass: SyncFirstPass?
+    /// Between a first pass and the full load. Writes are refused so none can
+    /// land in a store the full load is about to replace.
+    @ObservationIgnored
+    private var isLoadingRemainder = false
 
     private let historyManager = HistoryManager()
     private let runtime: SyncRuntime
@@ -275,6 +293,7 @@ public final class SyncEngine {
 
     private func performAccountReset(_ accountId: String?) async throws {
         isLocalDataReady = false
+        isFirstPassReady = false
         lastError = nil
         pendingCount = 0
 
@@ -298,12 +317,22 @@ public final class SyncEngine {
             try await accountStorage.selectAccount(accountId)
             guard let accountId else { return }
 
-            let hydrated = try await orchestrator.hydrateSelectedAccount()
+            defer { isLoadingRemainder = false }
+            let hydrated = try await orchestrator.hydrateSelectedAccount(firstPass: firstPass) {
+                isFirstPassReady = true
+                isLoadingRemainder = true
+            }
             boundAccountId = accountId
             lastSyncId = hydrated.meta.lastSyncId
             pendingCount = hydrated.pendingCount
             isLocalDataReady = !hydrated.meta.groupChangePending
         } catch {
+            // A first pass that never completed (an account switch cancelled
+            // the full load, or it failed) must not stay on screen.
+            if isFirstPassReady {
+                modelStore.clearAll()
+                isFirstPassReady = false
+            }
             lastError = error
             throw error
         }
@@ -333,6 +362,9 @@ public final class SyncEngine {
     ) -> Task<Void, Error>? {
         if orchestrator.isGroupChangeReconcilePending {
             return Task { throw SyncEngineError.privacyReconciliationPending }
+        }
+        if isLoadingRemainder {
+            return Task { throw SyncEngineError.localDataLoading }
         }
         guard let original = modelStore.snapshot(modelName: modelName, id: id) else {
             return nil
@@ -629,6 +661,9 @@ public final class SyncEngine {
         if orchestrator.isGroupChangeReconcilePending {
             throw SyncEngineError.privacyReconciliationPending
         }
+        if isLoadingRemainder {
+            throw SyncEngineError.localDataLoading
+        }
     }
 
     /// Reverts a transaction explicitly rejected by the server, so the UI
@@ -713,6 +748,7 @@ public final class SyncEngine {
             // Rows were just withheld; hosts gate their empty state on this,
             // so a quarantine mid-session reads as loading, not "no tasks".
             isLocalDataReady = false
+            isFirstPassReady = false
         case .syncError(let error):
             lastError = error
         case .outboxChange(let count):
@@ -731,6 +767,7 @@ public enum SyncEngineError: Error, LocalizedError {
     case accountScopedStorageRequired
     case invalidInsert(modelName: String)
     case privacyReconciliationPending
+    case localDataLoading
     case transactionRejected(modelName: String, modelId: String, reason: String?)
 
     public var errorDescription: String? {
@@ -741,6 +778,8 @@ public enum SyncEngineError: Error, LocalizedError {
             "Cannot create \(modelName) without an id"
         case .privacyReconciliationPending:
             "Sync is reconciling access; retry the change when sync completes"
+        case .localDataLoading:
+            "Local data is still loading; retry the change in a moment"
         case .transactionRejected(let modelName, let modelId, let reason):
             "Change to \(modelName) \(modelId) was rejected: \(reason ?? "unknown error")"
         }
