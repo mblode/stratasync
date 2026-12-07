@@ -7,6 +7,10 @@ public protocol AnyIdentityMap: AnyObject {
     func setFromDictionary(_ id: String, data: [String: Any]) throws
     func mergeFromDictionary(_ id: String, data: [String: Any]) throws
     func validateDictionary(_ data: [String: Any]) throws
+    /// Decodes a row without inserting it, for ``setDecoded(_:_:)``.
+    func decodeDictionary(_ data: [String: Any]) throws -> Any
+    /// Inserts a value ``decodeDictionary(_:)`` returned for this map.
+    func setDecoded(_ id: String, _ value: Any)
     func updateFromDictionary(_ id: String, changes: [String: Any])
     func deleteById(_ id: String)
     func snapshotById(_ id: String) -> [String: Any]?
@@ -233,6 +237,17 @@ extension IdentityMap {
 extension IdentityMap: AnyIdentityMap {
     public func validateDictionary(_ data: [String: Any]) throws {
         _ = try T(from: canonicalSyncIdentityFields(data))
+    }
+
+    public func decodeDictionary(_ data: [String: Any]) throws -> Any {
+        try T(from: canonicalSyncIdentityFields(data))
+    }
+
+    public func setDecoded(_ id: String, _ value: Any) {
+        guard let item = value as? T else {
+            preconditionFailure("setDecoded got a value this map did not decode")
+        }
+        set(canonicalSyncModelId(id), item)
     }
 
     public func setFromDictionary(_ id: String, data: [String: Any]) throws {
