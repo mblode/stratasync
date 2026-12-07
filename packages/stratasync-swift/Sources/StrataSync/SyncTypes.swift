@@ -417,6 +417,31 @@ public enum SyncHydrationOutcome: String, Sendable {
     case storage
     /// Cached rows were withheld pending an access reconciliation bootstrap.
     case quarantined
+    /// The host's ``SyncFirstPass`` rows were loaded; the rest follow.
+    case firstPass
+}
+
+/// The rows a host wants on screen before the rest of its local store loads.
+///
+/// A hydration with a first pass loads these rows (and replays pending work
+/// on them), publishes ``SyncEngine/isFirstPassReady``, then loads the whole
+/// store exactly as a hydration without one does. Only the first pass is
+/// filtered; the full load still reads every row.
+public struct SyncFirstPass: Sendable {
+    public enum Rows: Sendable, Equatable {
+        /// Every row of the model.
+        case all
+        /// Rows whose listed top-level fields are all absent or null.
+        case whereNull([String])
+    }
+
+    /// Model name to the rows of it the first pass loads. Models not listed
+    /// wait for the full load.
+    public var models: [String: Rows]
+
+    public init(_ models: [String: Rows]) {
+        self.models = models
+    }
 }
 
 // MARK: - SyncModel Protocol

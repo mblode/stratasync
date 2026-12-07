@@ -127,6 +127,32 @@ public final class SyncModelStore {
         return records
     }
 
+    /// The persisted rows a ``SyncFirstPass`` selects, for registered models.
+    func persistedRecords(
+        in storage: StorageAdapter,
+        firstPass: SyncFirstPass
+    ) async throws -> [StoredModelRecord] {
+        var records: [StoredModelRecord] = []
+        for modelName in supportedModelNames {
+            let items: [[String: Any]]
+            switch firstPass.models[modelName] {
+            case nil:
+                continue
+            case .all:
+                items = await storage.getAll(modelName: modelName)
+            case .whereNull(let fields):
+                items = await storage.getAll(modelName: modelName, whereNull: fields)
+            }
+            for item in items {
+                guard let id = item["id"] as? String else {
+                    throw SyncModelStoreError.missingModelId(modelName: modelName)
+                }
+                records.append(StoredModelRecord(modelName: modelName, id: id, data: item))
+            }
+        }
+        return records
+    }
+
     public func applyPendingOutbox(_ outbox: [Transaction]) {
         for tx in outbox where tx.state != .completed && tx.state != .failed {
             switch tx.action {
