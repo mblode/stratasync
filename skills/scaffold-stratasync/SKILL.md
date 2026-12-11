@@ -1,6 +1,7 @@
 ---
 name: scaffold-stratasync
-description: Scaffolds a complete Strata Sync app: a Next.js client and a Fastify + PostgreSQL sync server, with models, IndexedDB persistence, WebSocket deltas and the bootstrap/mutate routes wired up. Strata Sync is an open-source implementation of Linear's sync engine, so the vocabulary is Linear's (bootstrap, lastSyncId, delta packets, sync actions, sync groups, the transaction outbox). Use when asked to "scaffold stratasync", "create a stratasync app", "new stratasync project", "set up stratasync", "scaffold a sync app", "build an app like Linear", or "open source linear sync engine". For adding models, fields or sync groups to an app that already runs Strata Sync, use the stratasync skill instead.
+description: >-
+  Scaffolds a complete Strata Sync app: a Next.js client and a Fastify + PostgreSQL sync server, with models, IndexedDB persistence, WebSocket deltas and the bootstrap/mutate routes wired up. Strata Sync is an open-source implementation of Linear's sync engine, so the vocabulary is Linear's (bootstrap, lastSyncId, delta packets, sync actions, sync groups, the transaction outbox). Use when asked to "scaffold stratasync", "create a stratasync app", "new stratasync project", "set up stratasync", "scaffold a sync app", "build an app like Linear", or "open source linear sync engine". For adding models, fields or sync groups to an app that already runs Strata Sync, use the stratasync skill instead.
 ---
 
 # Scaffold a Strata Sync App
