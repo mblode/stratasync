@@ -13,3 +13,10 @@ allowBuilds:
   esbuild: true
   lefthook: true
   workerd: true
+
+# Vercel builds this project from the repo root and detects Next.js by
+# resolving `next` there. npm hoisted it to the root node_modules; pnpm keeps
+# it under apps/web, so every production build since the move failed with
+# NEXT_NO_VERSION. Hoisting just `next` restores what detection relies on.
+publicHoistPattern:
+  - next
