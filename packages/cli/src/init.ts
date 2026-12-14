@@ -164,7 +164,9 @@ export const init = async (options: InitOptions): Promise<InitResult> => {
   // The example ships its DATABASE_URL as .env.example; copying it in means
   // `npm run db:up` and `npm run dev:api` work with nothing else to edit.
   try {
-    await cp(join(dir, "api/.env.example"), join(dir, "api/.env"));
+    await cp(join(dir, "api/.env.example"), join(dir, "api/.env"), {
+      force: false,
+    });
   } catch {
     // no example env in the template; nothing to seed
   }

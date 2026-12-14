@@ -83,6 +83,18 @@ describe("stratasync init", () => {
     );
   });
 
+  it("keeps an existing api/.env when forced over a scaffold", async () => {
+    const dir = join(work, "taken");
+    await init({ dir, templateDir, version: "9.9.9" });
+    await writeFile(join(dir, "api/.env"), "DATABASE_URL=local-secret");
+
+    await init({ dir, force: true, templateDir, version: "9.9.9" });
+
+    await expect(readFile(join(dir, "api/.env"), "utf8")).resolves.toBe(
+      "DATABASE_URL=local-secret"
+    );
+  });
+
   it("rejects an invalid app name", async () => {
     await expect(
       init({ dir: join(work, "My App!"), templateDir })

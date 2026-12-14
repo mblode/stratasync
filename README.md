@@ -44,7 +44,7 @@ npm install react mobx mobx-react-lite
 
 ## Quickstart
 
-Three files. Or run `npx skills add mblode/stratasync` and let the skill
+Four files. Or run `npx skills add mblode/stratasync` and let the skill
 scaffold them for you.
 
 ### 1. Define your models (`lib/sync/models.ts`)
@@ -63,11 +63,15 @@ class Todo extends Model {
 
 ```typescript
 import { createSyncClient } from "@stratasync/client";
+import { ModelRegistry } from "@stratasync/core";
 import { createMobXReactivity } from "@stratasync/mobx";
 import { createIndexedDbStorage } from "@stratasync/storage-idb";
 import { createGraphQLTransport } from "@stratasync/transport-graphql";
 
-const client = createSyncClient({
+import "./models"; // registers Todo before the schema snapshot below
+
+export const client = createSyncClient({
+  schema: ModelRegistry.snapshot(),
   storage: createIndexedDbStorage(),
   transport: createGraphQLTransport({
     syncEndpoint: "/api/sync",
@@ -78,7 +82,25 @@ const client = createSyncClient({
 });
 ```
 
-### 3. Build reactive components (`components/todo-list.tsx`)
+### 3. Provide the client (`app/providers.tsx`)
+
+`useQuery` and `useSyncClient` read the client from context, so wrap the tree
+in `SyncProvider`. It starts the client on mount and stops it on unmount.
+
+```tsx
+"use client";
+
+import { SyncProvider } from "@stratasync/react";
+import type { ReactNode } from "react";
+
+import { client } from "@/lib/sync/client";
+
+export const Providers = ({ children }: { children: ReactNode }) => (
+  <SyncProvider client={client}>{children}</SyncProvider>
+);
+```
+
+### 4. Build reactive components (`components/todo-list.tsx`)
 
 ```tsx
 import { observer } from "mobx-react-lite";
