@@ -37,14 +37,11 @@ export const LandingProduction = () => (
           </p>
         </div>
 
-        <ul className="grid grid-cols-2 gap-3 md:grid-cols-3">
+        <ul className="grid grid-cols-2 gap-x-8 gap-y-6 md:grid-cols-3">
           {clients.map((client) => (
-            <li
-              className="rounded-2xl border border-border bg-card px-4 py-3.5"
-              key={client.name}
-            >
+            <li key={client.name}>
               <p className="font-sans text-sm font-semibold">{client.name}</p>
-              <p className="mt-0.5 text-muted-foreground text-xs">
+              <p className="mt-0.5 text-muted-foreground text-sm">
                 {client.stack}
               </p>
             </li>

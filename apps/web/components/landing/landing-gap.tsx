@@ -13,10 +13,7 @@ const BrokenAppMock = () => (
     {/* Offline warning */}
     <div className="flex items-center justify-between border-b border-border bg-amber-500/10 px-4 py-2 text-xs font-medium text-amber-700 dark:text-amber-400">
       <span>No internet connection</span>
-      <span className="flex items-center gap-1.5">
-        <span className="inline-block size-1.5 animate-pulse rounded-full bg-amber-500" />
-        Reconnecting&hellip;
-      </span>
+      <span>Reconnecting&hellip;</span>
     </div>
 
     {/* App header */}
