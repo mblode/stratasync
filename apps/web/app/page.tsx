@@ -140,7 +140,7 @@ const Home = async () => {
             <div className="container-wrapper">
               <div className="mx-auto max-w-3xl space-y-10">
                 <h2 className="mx-auto max-w-xl text-balance text-center font-sans text-3xl font-medium tracking-tight md:text-4xl">
-                  Get started in minutes
+                  Get started
                 </h2>
 
                 <div className="space-y-3">
@@ -164,33 +164,11 @@ const Home = async () => {
                   </div>
                 </div>
 
-                <p className="text-center">
-                  <Button asChild variant="link">
-                    <a href={`${siteConfig.links.docs}/quick-start`}>
-                      Full quick start, five steps
-                    </a>
-                  </Button>
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {/* WHAT — FAQ */}
-          <LandingFaq />
-
-          {/* Final CTA */}
-          <section className="py-16 md:py-32">
-            <div className="container-wrapper">
-              <div className="mx-auto max-w-3xl text-center">
-                <h2 className="text-balance font-sans text-4xl font-medium tracking-tight">
-                  Ready to build apps that just work?
-                </h2>
-                <p className="mx-auto mt-4 max-w-xl text-balance text-muted-foreground">
-                  Open-source. No vendor lock-in.
-                </p>
-                <div className="mt-6 flex flex-wrap justify-center gap-3">
+                <div className="flex flex-wrap justify-center gap-3">
                   <Button asChild size="lg">
-                    <a href={siteConfig.links.gettingStarted}>Get started</a>
+                    <a href={`${siteConfig.links.docs}/quick-start`}>
+                      Read the quick start
+                    </a>
                   </Button>
                   <Button asChild size="lg" variant="secondary">
                     <a href={siteConfig.links.github}>GitHub</a>
@@ -199,6 +177,9 @@ const Home = async () => {
               </div>
             </div>
           </section>
+
+          {/* WHAT — FAQ */}
+          <LandingFaq />
 
           <SiteFooter />
         </div>

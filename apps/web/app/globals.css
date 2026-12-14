@@ -2,7 +2,17 @@
 @import "./typeset.css";
 @import "tw-animate-css";
 
-@custom-variant dark (&:is(.dark *));
+/* The theme tokens follow the OS (prefers-color-scheme) and nothing sets a
+   .dark class, so a class-only variant left every dark: utility dead, the
+   Shiki dark palette included. Match the OS setting as well as the class. */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    @slot;
+  }
+}
 @plugin "@tailwindcss/typography";
 
 @theme inline {
