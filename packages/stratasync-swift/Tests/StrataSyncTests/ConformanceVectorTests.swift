@@ -53,6 +53,8 @@ struct ConformanceVectorTests {
         var name: String { raw["name"] as? String ?? "<unnamed>" }
         var input: [Any] { raw["input"] as? [Any] ?? [] }
         var shouldThrow: Bool { raw["throws"] as? Bool ?? false }
+        /// `unsupportedAction` or `malformed` where a throwing case pins which.
+        var errorKind: String? { raw["error"] as? String }
         /// Present-but-null and absent are different: a vector may legitimately
         /// expect `null`, so callers check `hasExpected` before reading this.
         var expected: Any? { raw["expected"] is NSNull ? nil : raw["expected"] }
@@ -165,6 +167,24 @@ struct ConformanceVectorTests {
         }
     }
 
+    /// A throwing case must throw, and where it pins the kind, the right one:
+    /// an action this build predates re-bootstraps, a malformed one never does.
+    @MainActor
+    static func expectThrow(_ testCase: VectorCase, _ body: () throws -> Void) {
+        do {
+            try body()
+            Issue.record("expected a throw — case: \(testCase.name)")
+        } catch {
+            guard let expected = testCase.errorKind else { return }
+            let actual: String = if case SyncTransportError.unsupportedSyncAction = error {
+                "unsupportedAction"
+            } else {
+                "malformed"
+            }
+            #expect(actual == expected, "wrong failure \(error) — case: \(testCase.name)")
+        }
+    }
+
     // MARK: - parseSyncAction
 
     @MainActor
@@ -179,9 +199,7 @@ struct ConformanceVectorTests {
             }
 
             if testCase.shouldThrow {
-                #expect(throws: (any Error).self, "expected a throw — case: \(testCase.name)") {
-                    _ = try transport.parseSyncAction(payload)
-                }
+                Self.expectThrow(testCase) { _ = try transport.parseSyncAction(payload) }
                 continue
             }
 
@@ -213,9 +231,7 @@ struct ConformanceVectorTests {
             }
 
             if testCase.shouldThrow {
-                #expect(throws: (any Error).self, "expected a throw — case: \(testCase.name)") {
-                    _ = try transport.parseDeltaPacket(payload)
-                }
+                Self.expectThrow(testCase) { _ = try transport.parseDeltaPacket(payload) }
                 continue
             }
 

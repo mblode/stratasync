@@ -540,6 +540,58 @@ describe("outbox rollback", () => {
     }
   });
 
+  // Regression: the rejection released the originals lock before writing
+  // "failed" and rolling back. A rebase that landed in that gap wrote the
+  // server's value into the stored original, but the rollback used the stale
+  // in-memory one and restored "Seed", a value the server had overwritten.
+  it("rolls back to the server's value when a rebase lands while the rejection is being recorded", async () => {
+    const { client, storage, transport } = setup({
+      rebaseStrategy: "client-wins",
+    });
+    try {
+      await client.start();
+      await client.update("Task", "task-1", { title: "Local" });
+      await waitUntil(() => transport.held.length === 1, "no send");
+      const [held] = transport.held;
+      const [tx1] = held?.batch.transactions ?? [];
+      if (!(held && tx1)) {
+        throw new Error("Expected a held mutation");
+      }
+
+      // Hold tx_1's "failed" write, after its original was settled.
+      const failedWrite = storage.holdOutboxWrite(
+        (clientTxId, updates) =>
+          clientTxId === tx1.clientTxId && updates.state === "failed"
+      );
+      reject(held, "forbidden");
+      await failedWrite.reached;
+
+      // Another client's write to the same field arrives in that gap.
+      transport.emitDelta({
+        actions: [
+          {
+            action: "U",
+            clientId: "other-client",
+            data: { id: "task-1", title: "Server" },
+            id: "20",
+            modelId: "task-1",
+            modelName: "Task",
+          },
+        ],
+        lastSyncId: "20",
+      });
+      await settle();
+      failedWrite.release();
+      await waitUntil(() => client.lastSyncId === "20", "delta not applied");
+      await settle();
+
+      expect(title(client)).toBe("Server");
+    } finally {
+      transport.release();
+      await client.stop();
+    }
+  });
+
   it("does not report an in-flight write as rejected when an earlier server write conflicts", async () => {
     const { client, events, transport } = setup();
     try {

@@ -87,6 +87,8 @@ private func settle() async { for _ in 0..<100 { await Task.yield() } }
 private final class CorpusTransport: SyncTransport {
     var responses: [[BootstrapEvent]] = []
     var buffered: [DeltaPacket] = []
+    /// A stream failure raised while no subscription was open, for the next one.
+    var bufferedFailure: Error?
     var continuation: AsyncThrowingStream<DeltaPacket, Error>.Continuation?
     var deltas: [DeltaPacket] = []
     var errors: [String: Error] = [:]
@@ -127,10 +129,30 @@ private final class CorpusTransport: SyncTransport {
             if connected { onConnectionStateChange?(.connected) }
             for packet in buffered { continuation.yield(packet) }
             buffered.removeAll()
+            if let failure = bufferedFailure {
+                bufferedFailure = nil
+                continuation.finish(throwing: failure)
+                self.continuation = nil
+            }
         }
     }
     func deliver(_ raw: [String: Any]) throws {
-        guard let packet = try parseDeltaPacket(raw) else { throw TestSupportError.missingField("packet") }
+        let packet: DeltaPacket?
+        do {
+            packet = try parseDeltaPacket(raw)
+        } catch SyncTransportError.unsupportedSyncAction(let action, let syncId, let modelName, let modelId) {
+            // As the socket transport does: an action this build predates
+            // fails the stream rather than being skipped.
+            let failure = SyncTransportError.unsupportedSyncAction(action: action, syncId: syncId, modelName: modelName, modelId: modelId)
+            if let continuation {
+                continuation.finish(throwing: failure)
+                self.continuation = nil
+            } else {
+                bufferedFailure = failure
+            }
+            return
+        }
+        guard let packet else { throw TestSupportError.missingField("packet") }
         if let continuation { continuation.yield(packet) } else { buffered.append(packet) }
     }
     func socket(_ open: Bool) {
@@ -171,6 +193,7 @@ struct ConformanceScenarioTests {
         "rebase-disjoint-fields-both-survive", "rebase-same-field-server-wins",
         "reconnect-backoff-closes-the-gap", "rejected-mutation-rolls-back",
         "schema-hash-mismatch-rebootstraps", "catchup-multipage-hasmore",
+        "unsupported-action-rebootstraps",
     ]
     nonisolated static let pending: Set<String> = []
 
