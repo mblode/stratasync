@@ -15,6 +15,7 @@ import type {
   Transaction,
   TransactionBatch,
 } from "../../core/src/index";
+import { systemRuntime } from "../../core/src/index";
 import { OutboxManager } from "../src/outbox-manager";
 import type {
   ClearStorageOptions,
@@ -727,5 +728,96 @@ describe(OutboxManager, () => {
 
     const active = await manager.getActiveTransactions();
     expect(active.map((tx) => tx.clientTxId)).toEqual([queuedTx.clientTxId]);
+  });
+
+  // Regression: an answer that left a transaction out reset the backoff before
+  // requeueing it, so a server that kept omitting it was retried every second
+  // forever instead of backing off.
+  it("keeps backing off while the server answers without a result for a transaction", async () => {
+    const storage = new InMemoryStorage();
+    const delays: number[] = [];
+    const tasks: (() => void)[] = [];
+    const mutate = vi
+      .fn<(batch: TransactionBatch) => Promise<MutateResult>>()
+      .mockResolvedValue({ results: [], success: true });
+    const manager = new OutboxManager({
+      batchMutations: false,
+      clientId: "client-1",
+      runtime: {
+        ...systemRuntime,
+        schedule: (task, ms) => {
+          delays.push(ms);
+          tasks.push(task);
+          return () => {
+            // Never cancelled in this test.
+          };
+        },
+      },
+      storage,
+      transport: new TestTransport(mutate),
+    });
+
+    await manager.insert("Task", "task-1", { id: "task-1", title: "Lost" });
+    expect(delays).toEqual([1000]);
+
+    for (let retry = 1; retry <= 3; retry += 1) {
+      tasks[retry - 1]?.();
+      await vi.waitFor(() => {
+        expect(delays).toHaveLength(retry + 1);
+      });
+    }
+
+    expect(mutate).toHaveBeenCalledTimes(4);
+    expect(delays).toEqual([1000, 2000, 4000, 8000]);
+  });
+
+  it("resets the backoff once the server answers for every transaction", async () => {
+    const storage = new InMemoryStorage();
+    const delays: number[] = [];
+    const tasks: (() => void)[] = [];
+    let answer = false;
+    const mutate = vi.fn((batch: TransactionBatch) =>
+      Promise.resolve<MutateResult>({
+        results: answer
+          ? batch.transactions.map((tx) => ({
+              clientTxId: tx.clientTxId,
+              success: true,
+            }))
+          : [],
+        success: true,
+      })
+    );
+    const manager = new OutboxManager({
+      batchMutations: false,
+      clientId: "client-1",
+      runtime: {
+        ...systemRuntime,
+        schedule: (task, ms) => {
+          delays.push(ms);
+          tasks.push(task);
+          return () => {
+            // Never cancelled in this test.
+          };
+        },
+      },
+      storage,
+      transport: new TestTransport(mutate),
+    });
+
+    await manager.insert("Task", "task-1", { id: "task-1", title: "A" });
+    tasks[0]?.();
+    await vi.waitFor(() => {
+      expect(delays).toEqual([1000, 2000]);
+    });
+
+    answer = true;
+    tasks[1]?.();
+    await vi.waitFor(async () => {
+      expect(await storage.getOutbox()).toHaveLength(0);
+    });
+
+    answer = false;
+    await manager.insert("Task", "task-2", { id: "task-2", title: "B" });
+    expect(delays).toEqual([1000, 2000, 1000]);
   });
 });

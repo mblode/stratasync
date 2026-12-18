@@ -6,7 +6,7 @@ import type {
   SubscribeOptions,
   SyncId,
 } from "@stratasync/core";
-import { maxSyncId } from "@stratasync/core";
+import { isUnsupportedSyncActionError, maxSyncId } from "@stratasync/core";
 
 import { parseDeltaPacket } from "./protocol.js";
 import type { AuthProvider, RetryConfig } from "./types.js";
@@ -666,7 +666,21 @@ export class WebSocketManager {
       return;
     }
 
-    const packet = parseDeltaPacket(parsed);
+    let packet: DeltaPacket | null;
+    try {
+      packet = parseDeltaPacket(parsed);
+    } catch (error) {
+      // A well-formed action this build predates (a newer server) is not
+      // garbage to skip: the next packet's lastSyncId would move the client's
+      // cursor past it and its changes would be lost for good. Fail the
+      // stream so the client keeps its cursor and re-bootstraps; nothing
+      // after this packet reaches it. Malformed frames are still dropped.
+      if (isUnsupportedSyncActionError(error)) {
+        this.failSubscriptions(error);
+        return;
+      }
+      throw error;
+    }
     if (!packet) {
       return;
     }

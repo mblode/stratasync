@@ -1,3 +1,7 @@
+import {
+  isUnsupportedSyncActionError,
+  parseDeltaPacket,
+} from "@stratasync/core";
 import * as fc from "fast-check";
 
 import type { AuthProvider, RetryConfig } from "../src/types";
@@ -142,6 +146,12 @@ const createManager = (
     retryConfig,
     MockWebSocket as unknown as typeof WebSocket
   );
+
+const deltaFrame = (id: string, action: string): string =>
+  JSON.stringify({
+    actions: [{ action, data: {}, id, modelId: "t1", modelName: "Task" }],
+    lastSyncId: id,
+  });
 
 afterEach(() => {
   instances.length = 0;
@@ -841,6 +851,46 @@ describe(WebSocketManager, () => {
     await manager.close();
   });
 
+  // Regression: a packet holding an action this build predates was dropped,
+  // and the next packet's lastSyncId then moved the client's cursor past it,
+  // losing its changes for good. The stream now fails instead, so the client
+  // keeps its cursor and re-bootstraps.
+  it("fails the stream on an action this client cannot apply, delivering nothing after it", async () => {
+    const manager = createManager();
+    const subscription = manager.subscribe({ afterSyncId: "0" });
+    const iterator = subscription[Symbol.asyncIterator]();
+    await flush();
+    const socket = lastSocket();
+    socket.simulateOpen();
+    await flush();
+    socket.simulateMessage(
+      JSON.stringify({ afterSyncId: "0", groups: [], type: "subscribed" })
+    );
+    await flush();
+
+    socket.simulateMessage(deltaFrame("5", "I"));
+    await flush();
+    const first = await iterator.next();
+    expect(first.value?.lastSyncId).toBe("5");
+
+    socket.simulateMessage(deltaFrame("6", "X"));
+    socket.simulateMessage(deltaFrame("7", "U"));
+    await flush();
+
+    await expect(iterator.next()).rejects.toMatchObject({
+      action: "X",
+      code: "UNSUPPORTED_SYNC_ACTION",
+      syncId: "6",
+    });
+    // Packet 7 must never reach the client: applying it moves the cursor
+    // past packet 6, whose changes would then never be fetched again.
+    await expect(iterator.next()).rejects.toMatchObject({
+      code: "UNSUPPORTED_SYNC_ACTION",
+    });
+
+    await manager.close();
+  });
+
   it("resolves a pending iterator when unsubscribe is called", async () => {
     const manager = createManager();
 
@@ -1049,15 +1099,33 @@ describe("WebSocketManager message fuzzing", () => {
         socket.simulateMessage(JSON.stringify(sentinel));
         await flush();
 
+        // A frame holding a well-formed action this build predates is a
+        // newer server, not garbage: the stream must fail on it (so the
+        // client re-bootstraps) rather than skip it, and nothing after it may
+        // be delivered.
+        const unsupported = frames.some((data) => {
+          try {
+            parseDeltaPacket(JSON.parse(data));
+            return false;
+          } catch (error) {
+            return isUnsupportedSyncActionError(error);
+          }
+        });
+
         for (let index = 0; index <= frames.length; index += 1) {
           const next = await Promise.race([
-            iterator.next(),
+            iterator.next().catch((error: unknown) => ({ error })),
             // oxlint-disable-next-line avoid-new -- bound a wedged stream
             new Promise<"wedged">((resolve) => {
               setTimeout(() => resolve("wedged"), 50);
             }),
           ]);
           expect(next).not.toBe("wedged");
+          if (typeof next === "object" && "error" in next) {
+            expect(unsupported).toBeTruthy();
+            expect(isUnsupportedSyncActionError(next.error)).toBeTruthy();
+            break;
+          }
           const { value } = next as IteratorResult<{
             actions: { id: string }[];
             lastSyncId: string;
@@ -1067,6 +1135,7 @@ describe("WebSocketManager message fuzzing", () => {
             expect(action.id).toMatch(/^\d+$/);
           }
           if (value.lastSyncId === "99999") {
+            expect(unsupported).toBeFalsy();
             break;
           }
           expect(index).toBeLessThan(frames.length);

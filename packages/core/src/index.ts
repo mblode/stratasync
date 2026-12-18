@@ -27,11 +27,15 @@ export {
 export type { ParsedBootstrapLine } from "./protocol/index.js";
 export {
   finalizeBootstrapMetadata,
+  isSupportedSyncActionType,
+  isUnsupportedSyncActionError,
   normalizeBootstrapMetadata,
   parseBootstrapLine,
   parseDeltaPacket,
   parseSyncAction,
   readNdjsonLines,
+  UNSUPPORTED_SYNC_ACTION,
+  UnsupportedSyncActionError,
 } from "./protocol/index.js";
 export {
   deserializeModelRecord,
