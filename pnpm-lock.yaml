@@ -603,6 +603,9 @@ importers:
       '@types/node':
         specifier: ^25.5.0
         version: 25.5.0
+      fast-check:
+        specifier: ^5.0.1
+        version: 5.0.1
       fastify:
         specifier: ^5.12.5
         version: 5.12.5

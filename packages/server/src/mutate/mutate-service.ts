@@ -22,35 +22,26 @@ import type {
   ModelLookup,
 } from "./model-registry.js";
 
-const SYNC_ACTION_DEDUP_CONSTRAINT =
-  "sync_actions_client_id_client_tx_id_unique";
-
 /**
- * Whether `error` is the dedup unique violation on (clientId, clientTxId).
+ * Whether `error` is a unique violation (SQLSTATE 23505) on any constraint.
+ *
+ * A resend that races its original can lose on the sync_actions
+ * (clientId, clientTxId) key, or earlier, on the model row's own key (an
+ * INSERT's primary key). Either way the caller then looks the clientTxId up:
+ * only a committed sync action makes the failure a duplicate.
  *
  * drizzle-orm 1.x wraps every driver error in a DrizzleQueryError whose
- * `cause` is the driver's error, so the cause chain is walked. node-postgres
- * names the constraint `constraint`; postgres.js names it `constraint_name`.
+ * `cause` is the driver's error, so the cause chain is walked.
  */
-const isSyncDedupUniqueConstraintError = (error: unknown): boolean => {
+const isUniqueViolation = (error: unknown): boolean => {
   let current: unknown = error;
   for (let depth = 0; depth < 5; depth += 1) {
     if (typeof current !== "object" || current === null) {
       return false;
     }
 
-    const maybeError = current as {
-      cause?: unknown;
-      code?: unknown;
-      constraint?: unknown;
-      constraint_name?: unknown;
-    };
-
-    if (
-      maybeError.code === "23505" &&
-      (maybeError.constraint === SYNC_ACTION_DEDUP_CONSTRAINT ||
-        maybeError.constraint_name === SYNC_ACTION_DEDUP_CONSTRAINT)
-    ) {
+    const maybeError = current as { cause?: unknown; code?: unknown };
+    if (maybeError.code === "23505") {
       return true;
     }
 
@@ -622,7 +613,7 @@ export class MutateService {
         syncId: workResult.syncAction.id,
       };
     } catch (error) {
-      if (isSyncDedupUniqueConstraintError(error)) {
+      if (isUniqueViolation(error)) {
         const duplicate = await this.dao.findSyncActionByClientTx(
           tx.clientId,
           tx.clientTxId
