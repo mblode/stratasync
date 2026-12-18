@@ -607,7 +607,10 @@ export class SyncOrchestrator {
    * `syncNow`, optionally bound to one run: once that run is cancelled the
    * fetched page is dropped and nothing further is done on its behalf.
    */
-  private async syncNowForRun(runToken?: number): Promise<void> {
+  private async syncNowForRun(
+    runToken?: number,
+    onOutboxError?: (error: unknown) => void
+  ): Promise<void> {
     const isStale = (): boolean =>
       runToken !== undefined && !this.isRunActive(runToken);
     try {
@@ -633,7 +636,16 @@ export class SyncOrchestrator {
 
     // Process pending outbox
     if (this.outboxManager) {
-      await this.outboxManager.processPendingTransactions();
+      try {
+        await this.outboxManager.processPendingTransactions();
+      } catch (error) {
+        // The outbox has already requeued what failed and retries it on its
+        // own timer; a caller that passes a handler must not be stopped by it.
+        if (!onOutboxError) {
+          throw error;
+        }
+        onOutboxError(error);
+      }
     }
   }
 
@@ -683,7 +695,14 @@ export class SyncOrchestrator {
     const { runToken } = this;
     (async () => {
       try {
-        await this.syncNowForRun(runToken);
+        // A failed outbox replay must not cost the delta stream: before, it
+        // threw out of here before the subscription below reopened, and the
+        // client got no server updates until the connection changed again.
+        await this.syncNowForRun(runToken, (error) => {
+          if (this.isRunActive(runToken)) {
+            this.handleSyncError(error);
+          }
+        });
         // A re-bootstrap that began while this catch-up ran owns the resume:
         // it reopens the stream from the replacement's cursor and reports
         // "syncing" once the replacement is in the identity maps. Doing

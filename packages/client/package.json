@@ -67,7 +67,8 @@
   },
   "devDependencies": {
     "@stratasync/conformance": "*",
-    "@stratasync/y-doc": "*"
+    "@stratasync/y-doc": "*",
+    "fast-check": "^5.0.1"
   },
   "peerDependencies": {
     "@stratasync/y-doc": "*"
