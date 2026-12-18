@@ -637,14 +637,19 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
     @Test func rejectedEarlierUpdateReappliesLaterSameModelMutation() async throws {
         let storage = MockStorageAdapter()
         let transport = MockSyncTransport()
+        // The verdict follows the transaction, not its index: under load the
+        // outbox can send the two updates in separate batches, and indexing
+        // `transactions[1]` of a one-transaction batch crashed the test run.
         transport.mutateHandler = { batch in
-            MutateResult(
-                success: false,
+            let results = batch.transactions.map { transaction in
+                transaction.payload["title"] as? String == "B"
+                    ? TransactionResult(clientTxId: transaction.clientTxId, success: false, syncId: nil, error: "rejected")
+                    : TransactionResult(clientTxId: transaction.clientTxId, success: true, syncId: "5", error: nil)
+            }
+            return MutateResult(
+                success: results.allSatisfy(\.success),
                 lastSyncId: "5",
-                results: [
-                    TransactionResult(clientTxId: batch.transactions[0].clientTxId, success: false, syncId: nil, error: "rejected"),
-                    TransactionResult(clientTxId: batch.transactions[1].clientTxId, success: true, syncId: "5", error: nil),
-                ]
+                results: results
             )
         }
         let modelStore = SyncModelStore()
