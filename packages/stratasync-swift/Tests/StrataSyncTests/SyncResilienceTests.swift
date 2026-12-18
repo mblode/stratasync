@@ -829,7 +829,12 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         #expect(unsupported.count == 1)
         #expect(await waitUntil { transport.bootstrapCount == 1 })
         #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
-        #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer")
+        // The snapshot commits to storage before the in-memory store swaps,
+        // so wait for the swap rather than reading it the moment the cursor
+        // moves.
+        #expect(await waitUntil {
+            modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer"
+        })
         await orchestrator.stop()
     }
 
@@ -919,7 +924,12 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
         // The retry waited the first step of the backoff.
         #expect(sleeps.contains(5))
-        #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer")
+        // The snapshot commits to storage before the in-memory store swaps,
+        // so wait for the swap rather than reading it the moment the cursor
+        // moves.
+        #expect(await waitUntil {
+            modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer"
+        })
         #expect(await waitUntil { orchestrator.state == .syncing })
         await orchestrator.stop()
     }
