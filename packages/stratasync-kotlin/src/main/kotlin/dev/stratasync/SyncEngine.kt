@@ -13,6 +13,17 @@ interface SyncTransport {
 data class Bootstrap(val rows: List<JsonObject>, val lastSyncId: String, val authorizedGroups: List<String>? = null)
 data class MutationResult(val clientTxId: String, val syncId: String? = null, val error: String? = null)
 class BootstrapRequired : Exception("Server requires a new snapshot")
+
+/**
+ * Backoff for the re-bootstrap an action this client predates forces. Each one is a full
+ * download, so it is rate-limited by time, not by how many packets applied in between: the
+ * first runs at once, each further one waits 5 s doubling to 5 min, and only ten minutes
+ * without such an action reset it (twice the max wait, so a server that keeps sending one
+ * never earns an immediate re-bootstrap again). Matches the TypeScript client.
+ */
+internal const val UNSUPPORTED_ACTION_RETRY_BASE_MS = 5_000L
+internal const val UNSUPPORTED_ACTION_RETRY_MAX_MS = 300_000L
+internal const val UNSUPPORTED_ACTION_QUIET_RESET_MS = 2 * UNSUPPORTED_ACTION_RETRY_MAX_MS
 class AuthenticationRequired : Exception("Authentication required")
 
 /**
@@ -40,6 +51,11 @@ class SyncEngine(
     private var sending = false
     private var seenOpen = false
     private var retryAttempt = 0
+    /** Bumped whenever the live stream is replaced or closed; fences its late packets. */
+    private var streamEpoch = 0L
+    private var unsupportedTimer: Cancellation? = null
+    private var unsupportedStrikes = 0
+    private var lastUnsupportedAt: Long? = null
     private val buffered = mutableListOf<JsonObject>()
     private val modelNames = models.map { it.string("name") }.toSet()
     private val schemaHash = MessageDigest.getInstance("SHA-256").digest(canonical(JsonArray(models)).toByteArray()).joinToString("") { "%02x".format(it) }
@@ -77,6 +93,7 @@ class SyncEngine(
     @Synchronized fun stop() {
         active = false; generation++; subscription?.cancel(); subscription = null
         batchTimer?.cancel(); batchTimer = null; retryTimer?.cancel(); retryTimer = null
+        unsupportedTimer?.cancel(); unsupportedTimer = null; unsupportedStrikes = 0; lastUnsupportedAt = null
         catchingUp = false; sending = false; seenOpen = false; buffered.clear(); state = "disconnected"
     }
 
@@ -128,7 +145,7 @@ class SyncEngine(
                     persist(Checkpoint(response.rows, outbox, meta))
                     privacyHidden = false
                     catchingUp = false; retryAttempt = 0; state = "syncing"; lastError = null
-                    drain(); if (active && epoch == generation) { connect(); flush() }
+                    if (drain() && active && epoch == generation) { connect(); flush() }
                 } catch (error: Throwable) { fail(error) }
             }, onFailure = { fail(it) })
         } }
@@ -137,8 +154,9 @@ class SyncEngine(
     private fun connect() {
         subscription?.cancel(); seenOpen = false
         val epoch = generation
+        val stream = ++streamEpoch
         subscription = transport.subscribe(cursor, groups, { packet -> synchronized(this) {
-            if (active && epoch == generation) {
+            if (active && epoch == generation && stream == streamEpoch) {
                 try { if (catchingUp) buffered.add(packet) else receive(packet) } catch (error: Throwable) { fail(error) }
             }
         } }, { connected -> synchronized(this) {
@@ -161,11 +179,12 @@ class SyncEngine(
                         val watermark = Wire.syncId(packet["lastSyncId"])
                         require(Wire.compareIds(watermark, requestedCursor) > 0) { "Paginated delta response did not advance cursor" }
                     }
-                    receive(packet)
+                    if (!receive(packet)) return@synchronized
                     if (!active || epoch != generation) return@synchronized
                     catchingUp = false
                     if (packet["hasMore"] == JsonPrimitive(true)) catchUp(after) else {
-                        retryAttempt = 0; lastError = null; state = "syncing"; drain(); if (active && epoch == generation) after()
+                        retryAttempt = 0; lastError = null; state = "syncing"
+                        if (drain() && active && epoch == generation) after()
                     }
                 } catch (error: Throwable) { fail(error) }
             }, onFailure = { error ->
@@ -184,19 +203,32 @@ class SyncEngine(
         } }
     }
 
-    private fun drain() {
+    /** False when a packet forced an unsupported-action re-bootstrap; the rest is dropped. */
+    private fun drain(): Boolean {
         val packets = buffered.toList(); buffered.clear()
-        for (packet in packets) receive(packet)
+        for (packet in packets) if (!receive(packet)) return false
+        return true
     }
 
-    private fun receive(raw: JsonObject) {
-        val packet = requireNotNull(Wire.packet(raw)) { "Invalid delta packet" }
+    /**
+     * Applies one packet. Returns false, having applied none of it, when it holds an action this
+     * client predates above the cursor: the stream is then closed and a re-bootstrap is owed.
+     */
+    private fun receive(raw: JsonObject): Boolean {
+        val decoded = Wire.lenientPacket(raw)
+        // Judged after stale ids are set aside, as the TypeScript client does: a leftover frame
+        // below the cursor must not force a re-bootstrap. An unsupported action wins over a
+        // malformed one wherever each sits in the packet.
+        val unsupported = decoded.unsupported.firstOrNull { Wire.compareIds(it.syncId, cursor) > 0 }
+        if (unsupported != null) { unsupportedAction(unsupported); return false }
+        decoded.malformed?.let { throw it }
+        val packet = requireNotNull(decoded.packet) { "Invalid delta packet" }
         if (packet.array("actions").any { it.jsonObject.string("action") in setOf("G", "S") }) {
             // Fence old callbacks before acquiring a replacement snapshot. The durable latch
             // survives process death; retained outbox entries must be re-authorized by presence.
-            stop(); active = true; quarantine(); bootstrap(); return
+            stop(); active = true; quarantine(); bootstrap(); return true
         }
-        if (privacyHidden) return
+        if (privacyHidden) return true
         var base = checkpoint.rows
         var outbox = checkpoint.outbox
         var nextCursor = cursor
@@ -207,7 +239,8 @@ class SyncEngine(
             val model = action.string("modelName"); val id = action.string("modelId"); val code = action.string("action")
             if (code == "C") { if (Wire.compareIds(syncId, nextCursor) > 0) nextCursor = syncId; continue }
             require(code in setOf("I", "U", "D", "A", "V")) { "Extension action $code requires an adapter capability not yet implemented" }
-            require(model in modelNames) { "Unregistered delta model $model" }
+            // A model this build does not register (a newer schema) is skipped, not fatal.
+            if (model !in modelNames) { if (Wire.compareIds(syncId, nextCursor) > 0) nextCursor = syncId; continue }
             val data = action["data"]!!.jsonObject
             val ownTx = if (action.optionalString("clientId") == clientId) action.optionalString("clientTxId") else null
             outbox = outbox.filterNot { tx ->
@@ -222,6 +255,31 @@ class SyncEngine(
         if (Wire.compareIds(watermark, nextCursor) > 0) nextCursor = watermark
         outbox = outbox.filterNot { tx -> tx.optionalString("syncId")?.let { Wire.compareIds(it, nextCursor) <= 0 } ?: false }
         persist(checkpoint.copy(rows = base, outbox = outbox, meta = patch(checkpoint.meta, "lastSyncId" to JsonPrimitive(nextCursor))))
+        return true
+    }
+
+    /**
+     * A packet held an action this client predates (a newer server). None of it was applied and
+     * the cursor did not move, so nothing is lost yet; but skipping it would let the next packet
+     * carry the cursor past it for good. Close the stream, report why, and re-bootstrap: a
+     * bootstrap returns rows, not actions, so the client converges without understanding it.
+     */
+    private fun unsupportedAction(error: UnsupportedSyncAction) {
+        subscription?.cancel(); subscription = null; streamEpoch++
+        buffered.clear(); catchingUp = false
+        lastError = error
+        if (unsupportedTimer != null) return
+        val now = runtime.now()
+        if (lastUnsupportedAt?.let { now - it >= UNSUPPORTED_ACTION_QUIET_RESET_MS } == true) unsupportedStrikes = 0
+        lastUnsupportedAt = now
+        val strikes = unsupportedStrikes++
+        if (strikes == 0) { bootstrap(); return }
+        val wait = minOf(UNSUPPORTED_ACTION_RETRY_BASE_MS shl minOf(strikes - 1, 16), UNSUPPORTED_ACTION_RETRY_MAX_MS)
+        val epoch = generation
+        unsupportedTimer = runtime.schedule(wait) { synchronized(this) {
+            unsupportedTimer = null
+            if (active && epoch == generation) bootstrap()
+        } }
     }
 
     private fun flush() {

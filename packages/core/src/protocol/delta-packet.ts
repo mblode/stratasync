@@ -200,18 +200,51 @@ export const parseSyncAction = (raw: Record<string, unknown>): SyncAction => {
 };
 
 /**
+ * Parses every object member of a packet's actions; other members are
+ * skipped. When some fail, which error the packet raises does not depend on
+ * where each sits: an action this build predates
+ * ({@link UnsupportedSyncActionError}) wins over a malformed one, because
+ * treating the packet as garbage to drop is what loses data, while failing on
+ * it costs only a re-bootstrap.
+ */
+const parseActions = (items: unknown[]): SyncAction[] => {
+  const actions: SyncAction[] = [];
+  let unsupported: Error | undefined;
+  let malformed: Error | undefined;
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
+    try {
+      actions.push(parseSyncAction(item as Record<string, unknown>));
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (isUnsupportedSyncActionError(failure)) {
+        unsupported ??= failure;
+      } else {
+        malformed ??= failure;
+      }
+    }
+  }
+  if (unsupported !== undefined) {
+    // oxlint-disable-next-line no-throw-literal -- an Error, rethrown as caught
+    throw unsupported;
+  }
+  if (malformed !== undefined) {
+    // oxlint-disable-next-line no-throw-literal -- an Error, rethrown as caught
+    throw malformed;
+  }
+  return actions;
+};
+
+/**
  * Parses a raw delta packet payload into a DeltaPacket. Accepts a bare array
  * of actions, a `{ type: "delta", packet }` envelope, a direct
  * `{ actions, lastSyncId }` object, or a single action object.
  */
 export const parseDeltaPacket = (raw: unknown): DeltaPacket | null => {
   if (Array.isArray(raw)) {
-    const actions = raw
-      .filter(
-        (item): item is Record<string, unknown> =>
-          typeof item === "object" && item !== null
-      )
-      .map((item) => parseSyncAction(item));
+    const actions = parseActions(raw);
     // oxlint-disable-next-line no-array-reduce
     const lastSyncId = actions.reduce(
       (max, action) => maxSyncId(max, action.id),
@@ -235,12 +268,7 @@ export const parseDeltaPacket = (raw: unknown): DeltaPacket | null => {
   }
 
   if (Array.isArray(payload.actions)) {
-    const actions = payload.actions
-      .filter(
-        (action): action is Record<string, unknown> =>
-          typeof action === "object" && action !== null
-      )
-      .map((action) => parseSyncAction(action));
+    const actions = parseActions(payload.actions);
     const lastSyncIdRaw = payload.lastSyncId;
     const lastSyncId =
       // oxlint-disable-next-line no-array-reduce

@@ -175,8 +175,8 @@
         "modelName": { "type": "string" },
         "modelId": { "type": "string" },
         "action": {
-          "enum": ["I", "U", "D", "A", "V"],
-          "description": "Insert, Update, Delete, Archive, unarchiVe."
+          "enum": ["I", "U", "D", "A", "V", "Z"],
+          "description": "Insert, Update, Delete, Archive, unarchiVe. Z stands for an action letter a newer server added and no implementation knows: a client must apply none of its packet, keep its cursor and re-bootstrap."
         },
         "data": { "type": ["object", "null"] },
         "groupId": { "type": "string" },

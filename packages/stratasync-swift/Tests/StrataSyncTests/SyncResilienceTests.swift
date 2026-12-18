@@ -741,12 +741,15 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
                         "action": "U",
                         "data": ["title": "would-apply"],
                     ],
+                    // Malformed: no action letter at all. (An unknown but
+                    // well-formed letter is a newer server's action instead;
+                    // see the test below.)
                     [
                         "syncId": "3",
                         "modelName": TestRecord.modelName,
                         "modelId": "task-1",
-                        "action": "X",
-                        "data": ["title": "unknown-action"],
+                        "action": "",
+                        "data": ["title": "malformed-action"],
                     ],
                 ],
             ])!
@@ -760,6 +763,69 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         #expect((await storage.getMeta()).lastSyncId == "1")
         #expect(await storage.get(modelName: TestRecord.modelName, id: "task-1")?["title"] as? String == "before")
         #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["title"] as? String == "before")
+        #expect(transport.bootstrapCount == 0)
+    }
+
+    /// Regression: an action letter this build predates was treated as a
+    /// broken stream, so the client reconnected from the same cursor forever
+    /// (or failed start outright on catch-up). It applies none of the packet,
+    /// keeps the cursor, reports the action and re-bootstraps: the snapshot
+    /// carries the action's effect as rows.
+    @Test func unsupportedActionAppliesNothingKeepsCursorAndRebootstraps() async throws {
+        let storage = MockStorageAdapter()
+        try await storage.setMeta(seededMeta(cursor: "1"))
+        try await storage.put(
+            modelName: TestRecord.modelName,
+            id: "task-1",
+            data: ["id": "task-1", "title": "before", "category": "inbox"]
+        )
+        let transport = MockSyncTransport()
+        transport.fetchDeltasHandler = { _, _ in
+            try transport.parseDeltaPacket([
+                "lastSyncId": "3",
+                "actions": [
+                    [
+                        "syncId": "2",
+                        "modelName": TestRecord.modelName,
+                        "modelId": "task-1",
+                        "action": "U",
+                        "data": ["title": "would-apply"],
+                    ],
+                    [
+                        "syncId": "3",
+                        "modelName": TestRecord.modelName,
+                        "modelId": "task-1",
+                        "action": "X",
+                        "data": ["category": "newer"],
+                    ],
+                ],
+            ])!
+        }
+        transport.bootstrapEvents = [
+            .model(
+                modelName: TestRecord.modelName,
+                data: ["id": "task-1", "title": "would-apply", "category": "newer"]
+            ),
+            .metadata(BootstrapMetadata(lastSyncId: "3", subscribedSyncGroups: ["ws-1"])),
+            .end(rowCount: 1),
+        ]
+        let (orchestrator, modelStore) = makeOrchestrator(storage: storage, transport: transport)
+        var unsupported: [Error] = []
+        orchestrator.onEvent = { event in
+            if case let .syncError(error) = event,
+               case SyncTransportError.unsupportedSyncAction = error {
+                unsupported.append(error)
+            }
+        }
+
+        try await orchestrator.start(groups: ["ws-1"])
+
+        #expect(transport.fetchDeltasCursors.first == "1")
+        #expect(unsupported.count == 1)
+        #expect(await waitUntil { transport.bootstrapCount == 1 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
+        #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer")
+        await orchestrator.stop()
     }
 
     /// The parser now trusts the wire, so the orchestrator is the layer that

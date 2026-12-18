@@ -297,7 +297,8 @@
     {
       "name": "a numeric lastSyncId is rejected, not coerced",
       "input": [{ "actions": [], "lastSyncId": 42 }],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "one undecodable action fails the whole packet",
@@ -310,7 +311,47 @@
           "lastSyncId": "2"
         }
       ],
-      "throws": true
+      "throws": true,
+      "error": "unsupportedAction"
+    },
+    {
+      "name": "an unsupported action after a malformed one still reads as unsupported",
+      "input": [
+        {
+          "actions": [
+            { "action": "I", "id": "1", "modelId": "t1" },
+            { "action": "X", "id": "2", "modelId": "t2", "modelName": "Task" }
+          ],
+          "lastSyncId": "2"
+        }
+      ],
+      "throws": true,
+      "error": "unsupportedAction"
+    },
+    {
+      "name": "an unsupported action before a malformed one still reads as unsupported",
+      "input": [
+        {
+          "actions": [
+            { "action": "X", "id": "2", "modelId": "t2", "modelName": "Task" },
+            { "action": "I", "id": "1", "modelId": "t1" }
+          ],
+          "lastSyncId": "2"
+        }
+      ],
+      "throws": true,
+      "error": "unsupportedAction"
+    },
+    {
+      "name": "a malformed action alone reads as malformed",
+      "input": [
+        {
+          "actions": [{ "action": "I", "id": "1", "modelId": "t1" }],
+          "lastSyncId": "1"
+        }
+      ],
+      "throws": true,
+      "error": "malformed"
     }
   ]
 }

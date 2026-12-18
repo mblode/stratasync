@@ -39,7 +39,11 @@ class ConformanceTest {
                     "read-ndjson-lines" -> JsonArray(Wire.ndjsonLines(input[0].jsonArray.joinToString("") { it.jsonPrimitive.content }.reader()).map(::JsonPrimitive).toList())
                     else -> error("Unwired vector $name")
                 }
-                if (case["throws"] == JsonPrimitive(true)) assertFails { evaluate() } else assertEquals(case["expected"], evaluate())
+                if (case["throws"] == JsonPrimitive(true)) {
+                    val error = assertFails { evaluate() }
+                    // An action this build predates re-bootstraps; a malformed one never does.
+                    case.optionalString("error")?.let { assertEquals(it, if (error is UnsupportedSyncAction) "unsupportedAction" else "malformed", error.toString()) }
+                } else assertEquals(case["expected"], evaluate())
             }
         }
     }

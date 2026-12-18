@@ -1,0 +1,382 @@
+{
+  "id": "unsupported-action-rebootstraps",
+  "description": "A newer server sends an action letter this client predates (Z stands for any such letter). The client must apply none of that packet, keep its cursor and re-bootstrap: a bootstrap returns rows, not actions, so an old client still converges. A full download is costly, so the re-bootstraps are rate-limited by time: the first runs at once, each further one waits 5 s doubling to 5 min, and only ten minutes without an unsupported action resets that, not an ordinary packet applying in between. A malformed action is a different case (vectors/parse-sync-action.json tells the two apart) and never re-bootstraps.",
+  "requires": ["bootstrap", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "expect",
+      "label": "steady state on the first snapshot",
+      "state": "syncing",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 1
+      }
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "102",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Newer",
+            "sortOrder": 2
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "102",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "other-client",
+            "data": {
+              "title": "Newer"
+            }
+          },
+          {
+            "syncId": "102",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the first unsupported action re-bootstraps at once, and the snapshot carries its effect as a row",
+      "state": "syncing",
+      "cursor": "102",
+      "transport": {
+        "bootstrapCount": 2
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Newer",
+            "sortOrder": 2
+          }
+        }
+      ]
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "104",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Later",
+            "sortOrder": 4
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "104",
+        "actions": [
+          {
+            "syncId": "103",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "other-client",
+            "data": {
+              "title": "Later"
+            }
+          },
+          {
+            "syncId": "104",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 4
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the next one backs off: nothing from its packet is applied and the cursor stays below it",
+      "cursor": "102",
+      "transport": {
+        "bootstrapCount": 2
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Newer",
+            "sortOrder": 2
+          }
+        }
+      ],
+      "storage": {
+        "lastSyncId": "102"
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 4999
+    },
+    {
+      "op": "expect",
+      "label": "still waiting out the 5 s backoff",
+      "cursor": "102",
+      "transport": {
+        "bootstrapCount": 2
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 1
+    },
+    {
+      "op": "expect",
+      "label": "the backed-off re-bootstrap converges",
+      "state": "syncing",
+      "cursor": "104",
+      "transport": {
+        "bootstrapCount": 3
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Later",
+            "sortOrder": 4
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "105",
+        "actions": [
+          {
+            "syncId": "105",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "other-client",
+            "data": {
+              "title": "Ordinary"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "ordinary writes still apply",
+      "cursor": "105",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Ordinary"
+          }
+        }
+      ]
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "106",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Ordinary",
+            "sortOrder": 6
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "106",
+        "actions": [
+          {
+            "syncId": "106",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 6
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "an applied packet does not reset the backoff: the next unsupported action waits 10 s",
+      "cursor": "105",
+      "transport": {
+        "bootstrapCount": 3
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 9999
+    },
+    {
+      "op": "expect",
+      "label": "still waiting",
+      "cursor": "105",
+      "transport": {
+        "bootstrapCount": 3
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 1
+    },
+    {
+      "op": "expect",
+      "label": "the doubled wait elapsed",
+      "state": "syncing",
+      "cursor": "106",
+      "transport": {
+        "bootstrapCount": 4
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "sortOrder": 6
+          }
+        }
+      ]
+    },
+    {
+      "op": "advanceClock",
+      "ms": 600000
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "107",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Ordinary",
+            "sortOrder": 7
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "107",
+        "actions": [
+          {
+            "syncId": "107",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 7
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "after ten quiet minutes the backoff resets: the next one re-bootstraps at once",
+      "state": "syncing",
+      "cursor": "107",
+      "transport": {
+        "bootstrapCount": 5
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "sortOrder": 7
+          }
+        }
+      ]
+    }
+  ]
+}

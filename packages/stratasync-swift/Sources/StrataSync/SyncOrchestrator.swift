@@ -5,6 +5,17 @@ import Foundation
 /// in one flush, while a badly stale client still can't buffer unboundedly.
 private let coalescedCatchUpActionLimit = 10_000
 
+/// Backoff for the re-bootstrap an action this client predates forces. Each
+/// one is a full download, so it is rate-limited by time, not by how many
+/// packets applied in between: the first runs at once, each further one waits
+/// 5 s doubling to 5 min, and only ten minutes without such an action reset it
+/// (twice the max wait, so a server that keeps sending one never earns an
+/// immediate re-bootstrap again). Matches the TypeScript client.
+private let unsupportedActionRetryBase: TimeInterval = 5
+private let unsupportedActionRetryMax: TimeInterval = 300
+/// In `SyncRuntime.now()` units (milliseconds).
+private let unsupportedActionQuietResetMs: TimeInterval = 2 * 300 * 1000
+
 @MainActor
 final class SyncOrchestrator {
     private let runtime: SyncRuntime
@@ -94,6 +105,12 @@ final class SyncOrchestrator {
         (false, false, .forced)
     var resubscribeDelay: TimeInterval = 2.0
     var groupChangeRetryDelay: TimeInterval = 2.0
+
+    private var unsupportedActionStrikes = 0
+    /// `runtime.now()` (milliseconds) when an unsupported-action re-bootstrap
+    /// was last requested.
+    private var lastUnsupportedActionAt: TimeInterval?
+    private var unsupportedActionBootstrapTask: Task<Void, Never>?
 
     var onCursorChange: ((SyncId) -> Void)?
     var onStateChange: ((SyncClientState) -> Void)?
@@ -324,7 +341,16 @@ final class SyncOrchestrator {
                 try await runSyncCycle(forceBootstrap: true, reason: .cursorTooOld)
                 return
             }
-            if isOfflineSyncError(error) {
+            if isUnsupportedSyncActionError(error) {
+                // Nothing of the page was applied and the cursor held. Close
+                // the stream so no later packet carries it past the action, and
+                // re-bootstrap, backing off; local data stays usable meanwhile.
+                deltaTask?.cancel()
+                deltaTask = nil
+                bufferedPackets.removeAll()
+                onEvent?(.syncError(error))
+                scheduleUnsupportedActionBootstrap()
+            } else if isOfflineSyncError(error) {
                 // We have local data (bootstrap/hydrate already succeeded), so
                 // stay alive offline: the WS subscribe replays from the current
                 // cursor once connectivity returns, covering the catch-up gap.
@@ -350,6 +376,7 @@ final class SyncOrchestrator {
         running = false
         catchUpRetryTask?.cancel()
         catchUpRetryTask = nil
+        clearUnsupportedActionBackoff()
         hasConnected = false
         reconnectPending = false
         groupChangeRetryTask?.cancel()
@@ -371,6 +398,7 @@ final class SyncOrchestrator {
         running = false
         catchUpRetryTask?.cancel()
         catchUpRetryTask = nil
+        clearUnsupportedActionBackoff()
         hasConnected = false
         reconnectPending = false
         groupChangeBootstrapPending = false
@@ -643,6 +671,22 @@ final class SyncOrchestrator {
         // this fence every cancelled stream starts another reconnect forever.
         guard running, !Task.isCancelled else { return }
 
+        // An action this client predates. One at or below the cursor is
+        // stale (a leftover frame): resubscribing from the cursor is enough.
+        // Otherwise nothing of its packet was applied and the cursor held, so
+        // re-bootstrap, backing off; resubscribing would only replay it.
+        if let error, case let SyncTransportError.unsupportedSyncAction(_, syncId, _, _) = error {
+            if isSyncIdGreaterThan(syncId, lastSyncId) {
+                onEvent?(.syncError(error))
+                scheduleUnsupportedActionBootstrap()
+                return
+            }
+            Task { [weak self] in
+                await self?.restartSubscription(forceBootstrap: false, skipDelay: true)
+            }
+            return
+        }
+
         if let error {
             onEvent?(.syncError(error))
         }
@@ -713,6 +757,12 @@ final class SyncOrchestrator {
                 deltaTask?.cancel()
                 deltaTask = nil
                 try? await runSyncCycle(forceBootstrap: true, reason: .cursorTooOld)
+            } else if isUnsupportedSyncActionError(error) {
+                deltaTask?.cancel()
+                deltaTask = nil
+                bufferedPackets.removeAll()
+                onEvent?(.syncError(error))
+                scheduleUnsupportedActionBootstrap()
             } else if isOfflineSyncError(error) {
                 scheduleCatchUpRetry()
             } else {
@@ -789,6 +839,47 @@ final class SyncOrchestrator {
             let packet = bufferedPackets.removeFirst()
             try await applyDeltaPacket(packet)
         }
+    }
+
+    private func isUnsupportedSyncActionError(_ error: Error) -> Bool {
+        if case SyncTransportError.unsupportedSyncAction = error {
+            return true
+        }
+        return false
+    }
+
+    /// Schedules the re-bootstrap an action this client predates forces,
+    /// rate-limited by time (see `unsupportedActionRetryBase`). A bootstrap
+    /// returns rows, not actions, so the client converges without
+    /// understanding the action. At most one is pending at a time.
+    private func scheduleUnsupportedActionBootstrap() {
+        guard running, unsupportedActionBootstrapTask == nil else { return }
+        let now = runtime.now()
+        if let last = lastUnsupportedActionAt, now - last >= unsupportedActionQuietResetMs {
+            unsupportedActionStrikes = 0
+        }
+        lastUnsupportedActionAt = now
+        let strikes = unsupportedActionStrikes
+        unsupportedActionStrikes += 1
+        let wait = strikes == 0
+            ? 0
+            : min(unsupportedActionRetryBase * pow(2.0, Double(min(strikes - 1, 16))), unsupportedActionRetryMax)
+        unsupportedActionBootstrapTask = Task { [weak self] in
+            guard let self else { return }
+            if wait > 0 {
+                do { try await self.runtime.sleep(wait) } catch { return }
+            }
+            guard self.running, !Task.isCancelled else { return }
+            self.unsupportedActionBootstrapTask = nil
+            await self.restartSubscription(forceBootstrap: true, reason: .forced)
+        }
+    }
+
+    private func clearUnsupportedActionBackoff() {
+        unsupportedActionBootstrapTask?.cancel()
+        unsupportedActionBootstrapTask = nil
+        unsupportedActionStrikes = 0
+        lastUnsupportedActionAt = nil
     }
 
     private func isBootstrapRequiredError(_ error: Error) -> Bool {

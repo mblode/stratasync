@@ -216,14 +216,16 @@
       "input": [
         { "action": "X", "modelId": "t1", "modelName": "Task", "syncId": "10" }
       ],
-      "throws": true
+      "throws": true,
+      "error": "unsupportedAction"
     },
     {
       "name": "a lowercase action letter is not the same action",
       "input": [
         { "action": "i", "modelId": "t1", "modelName": "Task", "syncId": "11" }
       ],
-      "throws": true
+      "throws": true,
+      "error": "unsupportedAction"
     },
     {
       "name": "the spelled-out mutation name is not a log action",
@@ -235,21 +237,24 @@
           "syncId": "12"
         }
       ],
-      "throws": true
+      "throws": true,
+      "error": "unsupportedAction"
     },
     {
       "name": "an empty action",
       "input": [
         { "action": "", "modelId": "t1", "modelName": "Task", "syncId": "13" }
       ],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "a non-string action",
       "input": [
         { "action": 1, "modelId": "t1", "modelName": "Task", "syncId": "14" }
       ],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "id is the fallback spelling of syncId",
@@ -306,27 +311,32 @@
       "input": [
         { "action": "I", "id": 4, "modelId": "t1", "modelName": "Task" }
       ],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "missing sync id",
       "input": [{ "action": "I", "modelId": "t1", "modelName": "Task" }],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "missing modelName",
       "input": [{ "action": "I", "modelId": "t1", "syncId": "17" }],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "missing modelId",
       "input": [{ "action": "I", "modelName": "Task", "syncId": "18" }],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "missing action",
       "input": [{ "modelId": "t1", "modelName": "Task", "syncId": "19" }],
-      "throws": true
+      "throws": true,
+      "error": "malformed"
     },
     {
       "name": "idempotency keys are echoed back",
@@ -470,6 +480,30 @@
         "modelId": "t1",
         "modelName": "Task"
       }
+    },
+    {
+      "name": "an unknown action letter with an empty model is malformed",
+      "input": [
+        { "action": "X", "modelId": "t1", "modelName": "", "syncId": "20" }
+      ],
+      "throws": true,
+      "error": "malformed"
+    },
+    {
+      "name": "an unknown action letter with an empty model id is malformed",
+      "input": [
+        { "action": "X", "modelId": "", "modelName": "Task", "syncId": "21" }
+      ],
+      "throws": true,
+      "error": "malformed"
+    },
+    {
+      "name": "an unknown action letter at sync id zero is malformed",
+      "input": [
+        { "action": "X", "modelId": "t1", "modelName": "Task", "syncId": "0" }
+      ],
+      "throws": true,
+      "error": "malformed"
     }
   ]
 }

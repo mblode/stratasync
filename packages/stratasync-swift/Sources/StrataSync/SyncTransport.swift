@@ -340,6 +340,13 @@ open class SyncTransport {
                 continuation.finish(throwing: error)
                 return
             }
+            // Nor can an action this build predates: reconnecting from the same
+            // cursor replays it forever. Surface it; the orchestrator keeps its
+            // cursor and re-bootstraps, backing off.
+            if case SyncTransportError.unsupportedSyncAction = error {
+                continuation.finish(throwing: error)
+                return
+            }
 
             guard shouldReconnect else {
                 continuation.finish()
@@ -671,10 +678,7 @@ open class SyncTransport {
         // Array of actions. Non-object members are skipped rather than fatal:
         // a padded or partially-null array still carries real actions.
         if let array = raw as? [Any] {
-            let actions = try array.compactMap { rawAction -> SyncAction? in
-                guard let action = rawAction as? [String: Any] else { return nil }
-                return try parseSyncAction(action)
-            }
+            let actions = try parseActions(array.compactMap { $0 as? [String: Any] })
             return DeltaPacket(
                 lastSyncId: derivedWatermark(actions),
                 actions: actions,
@@ -715,11 +719,10 @@ open class SyncTransport {
         guard let actionsRaw = payload["actions"] as? [Any] else {
             throw SyncTransportError.invalidResponse
         }
-        let actions = try actionsRaw.map { rawAction -> SyncAction in
-            guard let action = rawAction as? [String: Any] else {
-                throw SyncTransportError.invalidResponse
-            }
-            return try parseSyncAction(action)
+        let objects = actionsRaw.compactMap { $0 as? [String: Any] }
+        let actions = try parseActions(objects)
+        if objects.count != actionsRaw.count {
+            throw SyncTransportError.invalidResponse
         }
 
         // The server's watermark is taken verbatim when it supplies one, even
@@ -744,6 +747,38 @@ open class SyncTransport {
             actions: actions,
             hasMore: payload["hasMore"] as? Bool ?? false
         )
+    }
+
+    /// Parses every action. Which failure a packet raises does not depend on
+    /// where each action sits: an action this build predates wins over a
+    /// malformed one, because dropping the packet as garbage is what loses
+    /// data, while failing on it costs only a re-bootstrap. Of several, the one
+    /// with the highest sync ID is raised, so a caller that finds it at or below
+    /// its cursor knows every one of them is stale.
+    private func parseActions(_ raw: [[String: Any]]) throws -> [SyncAction] {
+        var actions: [SyncAction] = []
+        var unsupported: SyncTransportError?
+        var unsupportedSyncId = zeroSyncId
+        var malformed: Error?
+        for rawAction in raw {
+            do {
+                actions.append(try parseSyncAction(rawAction))
+            } catch let error as SyncTransportError {
+                if case let .unsupportedSyncAction(_, syncId, _, _) = error {
+                    if unsupported == nil || isSyncIdGreaterThan(syncId, unsupportedSyncId) {
+                        unsupported = error
+                        unsupportedSyncId = syncId
+                    }
+                } else if malformed == nil {
+                    malformed = error
+                }
+            } catch {
+                if malformed == nil { malformed = error }
+            }
+        }
+        if let unsupported { throw unsupported }
+        if let malformed { throw malformed }
+        return actions
     }
 
     /// The highest sync ID in the packet, compared numerically rather than
@@ -771,8 +806,19 @@ open class SyncTransport {
               let modelId = raw["modelId"] as? String,
               !modelId.isEmpty,
               let actionStr = raw["action"] as? String,
-              let action = SyncActionType(rawValue: actionStr) else {
+              !actionStr.isEmpty else {
             throw SyncTransportError.invalidResponse
+        }
+        // Everything else about the action is well formed, so an unknown letter
+        // is a newer server's action, not garbage. The corpus pins the two apart
+        // (`vectors/parse-sync-action.json`, `error`).
+        guard let action = SyncActionType(rawValue: actionStr) else {
+            throw SyncTransportError.unsupportedSyncAction(
+                action: actionStr,
+                syncId: syncId,
+                modelName: modelName,
+                modelId: modelId
+            )
         }
 
         // Malformed *optional* fields are discarded, never fatal. A required
@@ -838,6 +884,11 @@ enum SyncTransportError: Error, LocalizedError {
     case maxReconnectAttemptsReached
     case bootstrapRequired
     case incompleteBootstrap
+    /// A well-formed action whose letter this build predates (a newer server).
+    /// Unlike a malformed action it is not garbage to skip: the client applies
+    /// none of its packet, keeps its cursor and re-bootstraps, since a
+    /// bootstrap returns rows rather than actions.
+    case unsupportedSyncAction(action: String, syncId: SyncId, modelName: String, modelId: String)
 
     var errorDescription: String? {
         switch self {
@@ -851,6 +902,8 @@ enum SyncTransportError: Error, LocalizedError {
         case .bootstrapRequired: "Sync cursor is too old, full re-bootstrap required"
         case .incompleteBootstrap:
             "Bootstrap is missing its completion marker or its row count does not match"
+        case let .unsupportedSyncAction(action, syncId, modelName, modelId):
+            "Unknown action: \(action) (\(modelName):\(modelId) at sync id \(syncId)). This client predates it: apply none of the packet, keep the cursor and re-bootstrap."
         }
     }
 }

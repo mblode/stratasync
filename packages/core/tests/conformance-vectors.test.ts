@@ -7,6 +7,7 @@
 import { loadVectorFile } from "@stratasync/conformance";
 
 import {
+  isUnsupportedSyncActionError,
   parseBootstrapLine,
   parseDeltaPacket,
   parseSyncAction,
@@ -58,7 +59,22 @@ const describeVectors = (
 
       it(testCase.name, () => {
         if (testCase.throws === true) {
-          expect(() => call(args)).toThrow();
+          let thrown: unknown;
+          try {
+            call(args);
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown).toBeDefined();
+          // An action this build predates and a malformed one take different
+          // recovery paths (re-bootstrap vs drop), so the kind is pinned.
+          if (testCase.error !== undefined) {
+            expect(
+              isUnsupportedSyncActionError(thrown)
+                ? "unsupportedAction"
+                : "malformed"
+            ).toBe(testCase.error);
+          }
           return;
         }
         expect(toCorpusValue(call(args))).toStrictEqual(testCase.expected);

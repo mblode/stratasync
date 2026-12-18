@@ -78,12 +78,93 @@ class RecoveryTest {
         assertEquals(1, transport.counts["deltaFetchCount"])
     }
 
+    // A malformed action (no model) is not a newer server's: it never re-bootstraps.
     @Test fun badPacketDoesNotAdvanceCheckpointAndDisconnects() {
         val transport = ScriptedTransport(); bootstrap(transport)
         val storage = MemorySyncStorage(); val engine = SyncEngine(models, storage, transport, runtime(), "c1")
         engine.start(listOf("w1")); val before = storage.read()
-        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"101","action":"I","modelName":"Task","modelId":"t1"},{"syncId":"102","action":"X","modelName":"Task","modelId":"t2"}]}"""))
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"101","action":"I","modelName":"Task","modelId":"t1"},{"syncId":"102","action":"I","modelId":"t2"}]}"""))
         assertEquals(before, storage.read()); assertEquals("error", engine.state)
+        assertEquals(1, transport.counts["bootstrapCount"])
+    }
+
+    // Regression: an action letter this build predates stopped the engine with an error, so an
+    // old client stalled for good against a newer server.
+    @Test fun unsupportedActionAppliesNothingKeepsTheCursorAndRebootstraps() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val storage = MemorySyncStorage(); val engine = SyncEngine(models, storage, transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.bootstraps.add(Bootstrap(listOf(obj("""{"model":"Task","id":"t1","fields":{"id":"t1","title":"server","sortOrder":11}}""")), "102"))
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"101","action":"U","modelName":"Task","modelId":"t1","data":{"title":"server"}},{"syncId":"102","action":"X","modelName":"Task","modelId":"t1","data":{"sortOrder":11}}]}"""))
+        assertEquals(2, transport.counts["bootstrapCount"])
+        assertEquals("syncing", engine.state); assertEquals("102", engine.cursor)
+        assertEquals(JsonPrimitive(11), engine.rows().single()["fields"]!!.jsonObject["sortOrder"])
+
+        // The next one backs off, and nothing of its packet lands meanwhile.
+        val before = storage.read()
+        transport.deliver(obj("""{"lastSyncId":"104","actions":[{"syncId":"103","action":"U","modelName":"Task","modelId":"t1","data":{"title":"lost?"}},{"syncId":"104","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals(before, storage.read()); assertEquals("102", engine.cursor)
+        assertEquals(2, transport.counts["bootstrapCount"])
+        // Reported until a re-bootstrap converges.
+        val reported = assertIs<UnsupportedSyncAction>(engine.lastError)
+        assertEquals("X", reported.action); assertEquals("104", reported.syncId)
+        transport.bootstraps.add(Bootstrap(listOf(obj("""{"model":"Task","id":"t1","fields":{"id":"t1","title":"later","sortOrder":11}}""")), "104"))
+        time.advance(4999); assertEquals(2, transport.counts["bootstrapCount"])
+        time.advance(1); assertEquals(3, transport.counts["bootstrapCount"])
+        assertEquals("104", engine.cursor); assertEquals("syncing", engine.state)
+        engine.stop()
+    }
+
+    @Test fun ordinaryPacketsDoNotResetTheUnsupportedActionBackoff() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        repeat(5) { round ->
+            val ordinary = 101 + round * 2; val newer = ordinary + 1
+            transport.bootstraps.add(Bootstrap(listOf(initialRow), "$newer"))
+            transport.deliver(obj("""{"lastSyncId":"$ordinary","actions":[{"syncId":"$ordinary","action":"U","modelName":"Task","modelId":"t1","data":{"title":"w$round"}}]}"""))
+            transport.deliver(obj("""{"lastSyncId":"$newer","actions":[{"syncId":"$newer","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        }
+        // Only the first unknown action re-bootstrapped at once.
+        assertEquals(2, transport.counts["bootstrapCount"])
+        engine.stop()
+    }
+
+    @Test fun unsupportedActionAtOrBelowTheCursorIsStale() {
+        val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.deliver(obj("""{"lastSyncId":"100","actions":[{"syncId":"99","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"100","action":"X","modelName":"Task","modelId":"t1"},{"syncId":"101","action":"U","modelName":"Task","modelId":"t1","data":{"title":"fresh"}}]}"""))
+        assertEquals(1, transport.counts["bootstrapCount"]); assertNull(engine.lastError)
+        assertEquals("101", engine.cursor); assertEquals("fresh", engine.rows().single()["fields"]!!.jsonObject.string("title"))
+        engine.stop()
+    }
+
+    @Test fun anUnsupportedActionWinsOverAMalformedOneInEitherOrder() {
+        for (malformedFirst in listOf(true, false)) {
+            val transport = ScriptedTransport(); bootstrap(transport)
+            val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
+            engine.start(listOf("w1")); transport.socket(true)
+            transport.bootstraps.add(Bootstrap(emptyList(), "102"))
+            val malformed = """{"syncId":"101","action":"U","modelId":"t1"}"""
+            val unsupported = """{"syncId":"102","action":"X","modelName":"Task","modelId":"t1"}"""
+            val actions = if (malformedFirst) "$malformed,$unsupported" else "$unsupported,$malformed"
+            transport.deliver(obj("""{"lastSyncId":"102","actions":[$actions]}"""))
+            assertEquals(2, transport.counts["bootstrapCount"], "malformedFirst=$malformedFirst")
+            assertEquals("syncing", engine.state, "malformedFirst=$malformedFirst")
+            engine.stop()
+        }
+    }
+
+    @Test fun aDeltaForAnUnregisteredModelIsSkipped() {
+        val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"101","action":"I","modelName":"Newer","modelId":"n1","data":{}},{"syncId":"102","action":"U","modelName":"Task","modelId":"t1","data":{"title":"applied"}}]}"""))
+        assertEquals("syncing", engine.state); assertEquals("102", engine.cursor)
+        assertEquals("applied", engine.rows().single()["fields"]!!.jsonObject.string("title"))
+        engine.stop()
     }
 
     @Test fun cannotAccidentallyReuseAnotherClientsStore() {

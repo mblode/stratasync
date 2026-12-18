@@ -45,6 +45,10 @@
             "type": "boolean",
             "default": false,
             "description": "The call must fail. The message is deliberately not pinned — it is not part of the contract."
+          },
+          "error": {
+            "enum": ["unsupportedAction", "malformed"],
+            "description": "Which failure a throwing case must raise, where an implementation has to tell them apart. unsupportedAction: a well-formed action whose letter this build predates (a newer server); a client applies none of its packet, keeps its cursor and re-bootstraps. malformed: anything else; never treated as a newer server's action. Only with throws."
           }
         }
       }

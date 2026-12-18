@@ -50,13 +50,22 @@ export interface VectorCase {
   expected?: unknown;
   /** The call must fail. The message is deliberately not part of the contract. */
   throws?: boolean;
+  /**
+   * Which failure a throwing case raises, where the two take different
+   * recovery paths: an action this build predates (re-bootstrap) or anything
+   * malformed (never read as a newer server's action).
+   */
+  error?: "unsupportedAction" | "malformed";
 }
 
 /** Wire-encoded sync ID: a decimal string, because these outgrow 2^53. */
 export type SyncId = string;
 
-/** Single-letter action codes as they appear in the sync log. */
-export type LogAction = "I" | "U" | "D" | "A" | "V";
+/**
+ * Single-letter action codes as they appear in the sync log. `Z` stands for a
+ * letter a newer server added that no implementation knows.
+ */
+export type LogAction = "I" | "U" | "D" | "A" | "V" | "Z";
 
 /** Spelled-out action names as they appear in a mutation request. */
 export type MutationAction =

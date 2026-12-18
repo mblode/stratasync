@@ -88,7 +88,10 @@ const buildSchema = (models: ScenarioModel[]): SchemaDefinition => ({
 });
 
 const toSyncAction = (record: SyncActionRecord): SyncAction => ({
-  action: record.action,
+  // Passed through as the wire carries it, as a transport that does not
+  // decode actions would: a letter this build predates ("Z") is the client's
+  // to detect.
+  action: record.action as SyncAction["action"],
   clientId: record.clientId,
   clientTxId: record.clientTxId,
   data: record.data ?? {},
