@@ -494,6 +494,9 @@ importers:
       '@stratasync/conformance':
         specifier: '*'
         version: link:../conformance
+      fast-check:
+        specifier: ^5.0.1
+        version: 5.0.1
 
   packages/mobx:
     dependencies:
@@ -655,6 +658,10 @@ importers:
       '@stratasync/y-doc':
         specifier: ^2.6.0
         version: link:../y-doc
+    devDependencies:
+      fast-check:
+        specifier: ^5.0.1
+        version: 5.0.1
 
   packages/y-doc:
     dependencies:
