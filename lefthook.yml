@@ -13,6 +13,11 @@ pre-commit:
       run: pnpm exec oxlint --fix {staged_files}
       stage_fixed: true
       fail_text: "Lint errors found that could not be auto-fixed."
+    # oxlint cannot express "no Date.now()/Math.random() in the client"; this
+    # scan can. CI runs it through `pnpm run lint`.
+    - name: runtime-seam
+      glob: "packages/client/src/**/*.{ts,tsx}"
+      run: node scripts/check-runtime-seam.mjs {staged_files}
     # Rung 1: byte-exact corpus resources and real native suites. CI runs the
     # same npm commands, so an unavailable local toolchain is not a silent pass.
     - name: native-corpus

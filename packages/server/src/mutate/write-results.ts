@@ -10,7 +10,7 @@ const toAffectedRowCount = (value: unknown): number | null => {
   return null;
 };
 
-export const getAffectedRowCount = (result: unknown): number | null => {
+const getAffectedRowCount = (result: unknown): number | null => {
   const directCount = toAffectedRowCount(result);
   if (directCount !== null) {
     return directCount;

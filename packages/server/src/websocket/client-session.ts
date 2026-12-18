@@ -15,14 +15,14 @@ import type { AsyncMutex } from "../utils/async-mutex.js";
 import { buildDeltaFrame, buildErrorFrame } from "./messages.js";
 import { isPageBehindRetention } from "./replay.js";
 
-export const MAX_BUFFERED_ACTIONS = 10_000;
+const MAX_BUFFERED_ACTIONS = 10_000;
 
 const GAP_FILL_PAGE_SIZE = 1000;
 /**
  * Upper bound on gap-fill pages per call. A session further behind than this
  * is told to re-bootstrap rather than hold the socket while paging.
  */
-export const GAP_FILL_MAX_PAGES = 100;
+const GAP_FILL_MAX_PAGES = 100;
 
 export type SessionPhase = "idle" | "replaying" | "live" | "closed";
 

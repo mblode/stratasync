@@ -49,9 +49,3 @@ export const getOrCreateClientId = (storageKey = "sync_client_id"): string => {
 
   return clientId;
 };
-
-/**
- * Generates a unique transaction ID
- * Uses UUID v4 format for guaranteed uniqueness
- */
-export const generateClientTxId = (): string => generateUUID();
