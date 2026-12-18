@@ -179,4 +179,4 @@ transaction it means.
 
 ## Native coverage
 
-Swift and Kotlin both run all thirteen current shared engine scenarios and seven client wire-vector groups. Swift also runs its package-local resilience suite. Capability manifests describe tested shared coverage, not every feature implemented in each SDK; Android transport/storage adapters and membership-change reconciliation are not implemented. Client capability claims do not certify production readiness.
+Swift and Kotlin both run all sixteen current shared engine scenarios and seven client wire-vector groups. Swift also runs its package-local resilience suite. Capability manifests describe tested shared coverage, not every feature implemented in each SDK; Android transport/storage adapters and membership-change reconciliation are not implemented. Client capability claims do not certify production readiness.

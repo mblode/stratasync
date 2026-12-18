@@ -111,6 +111,15 @@ final class SyncOrchestrator {
     /// was last requested.
     private var lastUnsupportedActionAt: TimeInterval?
     private var unsupportedActionBootstrapTask: Task<Void, Never>?
+    /// An unsupported-action re-bootstrap has started and no snapshot has
+    /// landed since. Another unsupported action seen meanwhile (the same one on
+    /// the live stream and on catch-up, say) is not a new strike: the snapshot
+    /// in flight converges it. Cleared when a snapshot commits or the attempt
+    /// fails, which retries it on the backoff.
+    private var unsupportedActionBootstrapOwed = false
+    /// The highest unsupported action seen while one was owed. If the snapshot
+    /// that lands still sits below it, that one needs a re-bootstrap of its own.
+    private var unsupportedActionSeenWhileOwed: SyncId?
 
     var onCursorChange: ((SyncId) -> Void)?
     var onStateChange: ((SyncClientState) -> Void)?
@@ -307,10 +316,14 @@ final class SyncOrchestrator {
             backgroundActivity?.end()
             if let bootstrapReason {
                 onEvent?(.bootstrapFailed(reason: bootstrapReason, error: error))
+                unsupportedActionBootstrapFailed()
             }
             throw error
         }
         backgroundActivity?.end()
+        if fetchedBootstrap != nil {
+            unsupportedActionBootstrapConverged()
+        }
         if let bootstrapReason, let fetchedBootstrap {
             onEvent?(.bootstrapFinished(
                 reason: bootstrapReason,
@@ -349,7 +362,7 @@ final class SyncOrchestrator {
                 deltaTask = nil
                 bufferedPackets.removeAll()
                 onEvent?(.syncError(error))
-                scheduleUnsupportedActionBootstrap()
+                scheduleUnsupportedActionBootstrap(seen: unsupportedActionSyncId(error))
             } else if isOfflineSyncError(error) {
                 // We have local data (bootstrap/hydrate already succeeded), so
                 // stay alive offline: the WS subscribe replays from the current
@@ -678,7 +691,7 @@ final class SyncOrchestrator {
         if let error, case let SyncTransportError.unsupportedSyncAction(_, syncId, _, _) = error {
             if isSyncIdGreaterThan(syncId, lastSyncId) {
                 onEvent?(.syncError(error))
-                scheduleUnsupportedActionBootstrap()
+                scheduleUnsupportedActionBootstrap(seen: syncId)
                 return
             }
             Task { [weak self] in
@@ -762,7 +775,7 @@ final class SyncOrchestrator {
                 deltaTask = nil
                 bufferedPackets.removeAll()
                 onEvent?(.syncError(error))
-                scheduleUnsupportedActionBootstrap()
+                scheduleUnsupportedActionBootstrap(seen: unsupportedActionSyncId(error))
             } else if isOfflineSyncError(error) {
                 scheduleCatchUpRetry()
             } else {
@@ -848,12 +861,27 @@ final class SyncOrchestrator {
         return false
     }
 
+    private func unsupportedActionSyncId(_ error: Error) -> SyncId? {
+        if case let SyncTransportError.unsupportedSyncAction(_, syncId, _, _) = error {
+            return syncId
+        }
+        return nil
+    }
+
     /// Schedules the re-bootstrap an action this client predates forces,
     /// rate-limited by time (see `unsupportedActionRetryBase`). A bootstrap
     /// returns rows, not actions, so the client converges without
-    /// understanding the action. At most one is pending at a time.
-    private func scheduleUnsupportedActionBootstrap() {
-        guard running, unsupportedActionBootstrapTask == nil else { return }
+    /// understanding the action. At most one is pending or running at a time:
+    /// an action `seen` while one runs is noted, not counted as a strike.
+    private func scheduleUnsupportedActionBootstrap(seen syncId: SyncId? = nil) {
+        guard running else { return }
+        if unsupportedActionBootstrapOwed {
+            if let syncId {
+                unsupportedActionSeenWhileOwed = unsupportedActionSeenWhileOwed.map { maxSyncId($0, syncId) } ?? syncId
+            }
+            return
+        }
+        guard unsupportedActionBootstrapTask == nil else { return }
         let now = runtime.now()
         if let last = lastUnsupportedActionAt, now - last >= unsupportedActionQuietResetMs {
             unsupportedActionStrikes = 0
@@ -871,13 +899,42 @@ final class SyncOrchestrator {
             }
             guard self.running, !Task.isCancelled else { return }
             self.unsupportedActionBootstrapTask = nil
+            // Owed from here until a snapshot commits or the attempt fails,
+            // even when the restart is queued behind one already running.
+            self.unsupportedActionBootstrapOwed = true
+            self.unsupportedActionSeenWhileOwed = nil
             await self.restartSubscription(forceBootstrap: true, reason: .forced)
         }
+    }
+
+    /// A snapshot committed: it carries the effect of every action the server
+    /// had logged, so an owed unsupported-action re-bootstrap is done, unless
+    /// a newer unsupported action arrived while it ran.
+    private func unsupportedActionBootstrapConverged() {
+        guard unsupportedActionBootstrapOwed else { return }
+        unsupportedActionBootstrapOwed = false
+        let seen = unsupportedActionSeenWhileOwed
+        unsupportedActionSeenWhileOwed = nil
+        if let seen, isSyncIdGreaterThan(seen, lastSyncId) {
+            scheduleUnsupportedActionBootstrap(seen: seen)
+        }
+    }
+
+    /// The re-bootstrap failed. The stream is closed and the cursor still sits
+    /// below the action, so nothing else would bring the client up to date:
+    /// retry, on the same backoff, as the TypeScript client does.
+    private func unsupportedActionBootstrapFailed() {
+        guard unsupportedActionBootstrapOwed else { return }
+        unsupportedActionBootstrapOwed = false
+        unsupportedActionSeenWhileOwed = nil
+        scheduleUnsupportedActionBootstrap()
     }
 
     private func clearUnsupportedActionBackoff() {
         unsupportedActionBootstrapTask?.cancel()
         unsupportedActionBootstrapTask = nil
+        unsupportedActionBootstrapOwed = false
+        unsupportedActionSeenWhileOwed = nil
         unsupportedActionStrikes = 0
         lastUnsupportedActionAt = nil
     }

@@ -199,6 +199,9 @@ export const parseSyncAction = (raw: Record<string, unknown>): SyncAction => {
   return result;
 };
 
+const isGroupChangeAction = (action: SyncAction): boolean =>
+  action.action === "G" || action.action === "S";
+
 /**
  * Parses every object member of a packet's actions; other members are
  * skipped. When some fail, which error the packet raises does not depend on
@@ -206,6 +209,15 @@ export const parseSyncAction = (raw: Record<string, unknown>): SyncAction => {
  * ({@link UnsupportedSyncActionError}) wins over a malformed one, because
  * treating the packet as garbage to drop is what loses data, while failing on
  * it costs only a re-bootstrap.
+ *
+ * One exception: a packet that also holds a group change (`G` or `S`) and no
+ * malformed action decodes without the actions this build predates. A group
+ * change may revoke access, and the client must quarantine on it before
+ * anything else; failing the packet would hide it behind the unknown action
+ * and leave revoked rows on screen until a backed-off re-bootstrap. Nothing
+ * is lost by dropping the unknown actions: a client applies no part of a
+ * packet with a group change, keeps its cursor and re-bootstraps, and the
+ * snapshot carries their effect as rows.
  */
 const parseActions = (items: unknown[]): SyncAction[] => {
   const actions: SyncAction[] = [];
@@ -226,7 +238,10 @@ const parseActions = (items: unknown[]): SyncAction[] => {
       }
     }
   }
-  if (unsupported !== undefined) {
+  if (
+    unsupported !== undefined &&
+    (malformed !== undefined || !actions.some(isGroupChangeAction))
+  ) {
     // oxlint-disable-next-line no-throw-literal -- an Error, rethrown as caught
     throw unsupported;
   }

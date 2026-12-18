@@ -90,10 +90,14 @@ object Wire {
      * Decodes every object member. Which failure a packet raises does not depend on where each
      * action sits: an action this build predates wins over a malformed one, because dropping the
      * packet as garbage is what loses data, while failing on it costs only a re-bootstrap.
+     * One exception: beside a group change (G or S) and no malformed action, the unsupported
+     * actions are dropped instead. The client must quarantine on the group change first, and the
+     * re-bootstrap that change forces carries their effect as rows.
      */
     private fun actions(raw: JsonArray): List<JsonObject> {
         val decoded = decode(raw)
-        decoded.unsupported.firstOrNull()?.let { throw it }
+        val groupChange = decoded.malformed == null && decoded.actions.any { it.string("action") in setOf("G", "S") }
+        if (!groupChange) decoded.unsupported.firstOrNull()?.let { throw it }
         decoded.malformed?.let { throw it }
         return decoded.actions
     }

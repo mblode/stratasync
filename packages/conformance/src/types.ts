@@ -62,10 +62,11 @@ export interface VectorCase {
 export type SyncId = string;
 
 /**
- * Single-letter action codes as they appear in the sync log. `Z` stands for a
- * letter a newer server added that no implementation knows.
+ * Single-letter action codes as they appear in the sync log. `G` and `S` are
+ * group changes. `Z` stands for a letter a newer server added that no
+ * implementation knows.
  */
-export type LogAction = "I" | "U" | "D" | "A" | "V" | "Z";
+export type LogAction = "I" | "U" | "D" | "A" | "V" | "G" | "S" | "Z";
 
 /** Spelled-out action names as they appear in a mutation request. */
 export type MutationAction =

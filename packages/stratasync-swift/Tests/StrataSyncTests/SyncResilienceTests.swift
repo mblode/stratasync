@@ -828,6 +828,97 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         await orchestrator.stop()
     }
 
+    /// Regression: when the re-bootstrap an unsupported action forced failed,
+    /// the orchestrator only retried if a group change was owed. Otherwise it
+    /// sat in `.error` with the stream closed and the cursor below the action,
+    /// stale for good. It now retries on the unsupported-action backoff.
+    @Test func failedUnsupportedActionRebootstrapRetriesOnTheBackoff() async throws {
+        let storage = MockStorageAdapter()
+        try await storage.setMeta(seededMeta(cursor: "1"))
+        try await storage.put(
+            modelName: TestRecord.modelName,
+            id: "task-1",
+            data: ["id": "task-1", "title": "before", "category": "inbox"]
+        )
+        let transport = MockSyncTransport()
+        var fetches = 0
+        transport.fetchDeltasHandler = { after, _ in
+            fetches += 1
+            guard fetches == 1 else {
+                return DeltaPacket(lastSyncId: after, actions: [], hasMore: false)
+            }
+            return try transport.parseDeltaPacket([
+                "lastSyncId": "3",
+                "actions": [
+                    [
+                        "syncId": "3",
+                        "modelName": TestRecord.modelName,
+                        "modelId": "task-1",
+                        "action": "X",
+                        "data": ["category": "newer"],
+                    ],
+                ],
+            ])!
+        }
+        let snapshot: [BootstrapEvent] = [
+            .model(
+                modelName: TestRecord.modelName,
+                data: ["id": "task-1", "title": "before", "category": "newer"]
+            ),
+            .metadata(BootstrapMetadata(lastSyncId: "3", subscribedSyncGroups: ["ws-1"])),
+            .end(rowCount: 1),
+        ]
+        transport.bootstrapStreamProvider = {
+            // The first attempt fails; the retry succeeds.
+            if transport.bootstrapCount == 1 {
+                return AsyncThrowingStream { $0.finish(throwing: URLError(.notConnectedToInternet)) }
+            }
+            return AsyncThrowingStream { continuation in
+                for event in snapshot { continuation.yield(event) }
+                continuation.finish()
+            }
+        }
+        // Sleeps return at once but are recorded, so the backoff is visible
+        // without waiting it out.
+        var sleeps: [TimeInterval] = []
+        let runtime = SyncRuntime(
+            now: { Date().timeIntervalSince1970 * 1000.0 },
+            transactionId: { UUID().uuidString },
+            sleep: { seconds in
+                sleeps.append(seconds)
+                await Task.yield()
+            }
+        )
+        let modelStore = SyncModelStore()
+        modelStore.register(TestRecord.self)
+        let outbox = OutboxManager(
+            storage: storage,
+            transport: transport,
+            clientId: "client-a",
+            batchDelay: 0.01,
+            baseRetryDelay: 0.05
+        )
+        let orchestrator = SyncOrchestrator(
+            storage: storage,
+            transport: transport,
+            modelStore: modelStore,
+            outboxManager: outbox,
+            runtime: runtime
+        )
+        orchestrator.resubscribeDelay = 0.05
+        orchestrator.groupChangeRetryDelay = 0.02
+
+        try await orchestrator.start(groups: ["ws-1"])
+
+        #expect(await waitUntil { transport.bootstrapCount == 2 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
+        // The retry waited the first step of the backoff.
+        #expect(sleeps.contains(5))
+        #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer")
+        #expect(await waitUntil { orchestrator.state == .syncing })
+        await orchestrator.stop()
+    }
+
     /// The parser now trusts the wire, so the orchestrator is the layer that
     /// refuses to *apply* a self-contradictory packet: an action beyond the
     /// watermark would be stored under a cursor that skips straight past it.

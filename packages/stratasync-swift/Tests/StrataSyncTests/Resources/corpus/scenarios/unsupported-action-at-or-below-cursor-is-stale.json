@@ -1,0 +1,128 @@
+{
+  "id": "unsupported-action-at-or-below-cursor-is-stale",
+  "description": "An action this client predates whose sync id is at or below the cursor is stale, for example a leftover frame from a stream the client replaced. The client already holds that position, so it must not re-bootstrap; ordinary packets after it still apply.",
+  "requires": ["bootstrap", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "expect",
+      "label": "steady state on the first snapshot",
+      "state": "syncing",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 1
+      }
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "100",
+        "actions": [
+          {
+            "syncId": "100",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 9
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "no re-bootstrap for a stale unknown action, and nothing of it applied",
+      "state": "syncing",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 1
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "101",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "other-client",
+            "data": {
+              "title": "Later"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the next ordinary packet applies",
+      "state": "syncing",
+      "cursor": "101",
+      "transport": {
+        "bootstrapCount": 1
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Later"
+          }
+        }
+      ]
+    }
+  ]
+}

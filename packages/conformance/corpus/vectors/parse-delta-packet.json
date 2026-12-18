@@ -1,6 +1,6 @@
 {
   "fn": "parseDeltaPacket",
-  "description": "Decoding a delta packet off the wire. One positional argument: the raw payload. Four shapes are accepted — a bare array of actions, a `{type:\"delta\", packet}` socket envelope, a direct `{actions, lastSyncId, hasMore}` object, and a single bare action — and anything else decodes to null rather than throwing. `lastSyncId` is the server's watermark and is taken verbatim when the payload supplies one, even when it sits behind the highest action in the same packet; it is only derived from the actions when the payload omits it. `hasMore` is absent unless the payload carries a real boolean. Action order is preserved exactly as received; the packet is not re-sorted.",
+  "description": "Decoding a delta packet off the wire. One positional argument: the raw payload. Four shapes are accepted — a bare array of actions, a `{type:\"delta\", packet}` socket envelope, a direct `{actions, lastSyncId, hasMore}` object, and a single bare action — and anything else decodes to null rather than throwing. `lastSyncId` is the server's watermark and is taken verbatim when the payload supplies one, even when it sits behind the highest action in the same packet; it is only derived from the actions when the payload omits it. `hasMore` is absent unless the payload carries a real boolean. Action order is preserved exactly as received; the packet is not re-sorted. A packet holding an action this build predates fails whole (`unsupportedAction`), except that one which also holds a group change (`G` or `S`) and no malformed action decodes without the unsupported actions: a client must quarantine on the group change first, and the re-bootstrap that change forces carries their effect as rows.",
   "cases": [
     {
       "name": "empty actions with an explicit watermark",
@@ -352,6 +352,87 @@
       ],
       "throws": true,
       "error": "malformed"
+    },
+    {
+      "name": "a group change in the packet wins over an unsupported action, which is dropped",
+      "input": [
+        {
+          "actions": [
+            {
+              "action": "S",
+              "data": { "subscribedSyncGroups": ["w2"] },
+              "id": "1",
+              "modelId": "sync-groups",
+              "modelName": "SyncGroup"
+            },
+            { "action": "X", "id": "2", "modelId": "t2", "modelName": "Task" }
+          ],
+          "lastSyncId": "2"
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "action": "S",
+            "data": { "subscribedSyncGroups": ["w2"] },
+            "id": "1",
+            "modelId": "sync-groups",
+            "modelName": "SyncGroup"
+          }
+        ],
+        "lastSyncId": "2"
+      }
+    },
+    {
+      "name": "a group change after an unsupported action wins too",
+      "input": [
+        {
+          "actions": [
+            { "action": "X", "id": "1", "modelId": "t2", "modelName": "Task" },
+            {
+              "action": "G",
+              "data": { "subscribedSyncGroups": ["w2"] },
+              "id": "2",
+              "modelId": "sync-groups",
+              "modelName": "SyncGroup"
+            }
+          ],
+          "lastSyncId": "2"
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "action": "G",
+            "data": { "subscribedSyncGroups": ["w2"] },
+            "id": "2",
+            "modelId": "sync-groups",
+            "modelName": "SyncGroup"
+          }
+        ],
+        "lastSyncId": "2"
+      }
+    },
+    {
+      "name": "beside a malformed action an unsupported one stays fatal, group change or not",
+      "input": [
+        {
+          "actions": [
+            {
+              "action": "S",
+              "data": { "subscribedSyncGroups": ["w2"] },
+              "id": "1",
+              "modelId": "sync-groups",
+              "modelName": "SyncGroup"
+            },
+            { "action": "X", "id": "2", "modelId": "t2", "modelName": "Task" },
+            { "action": "I", "id": "3", "modelId": "t3" }
+          ],
+          "lastSyncId": "3"
+        }
+      ],
+      "throws": true,
+      "error": "unsupportedAction"
     }
   ]
 }

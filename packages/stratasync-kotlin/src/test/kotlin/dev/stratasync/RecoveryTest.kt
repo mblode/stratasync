@@ -157,6 +157,60 @@ class RecoveryTest {
         }
     }
 
+    // Regression: a group change reset the unsupported-action backoff (it restarted the engine
+    // through stop()), so a server mixing revocations with unknown actions earned an immediate
+    // full re-bootstrap each time.
+    @Test fun aGroupChangeDoesNotResetTheUnsupportedActionBackoff() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals(2, transport.counts["bootstrapCount"])
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "102"))
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"102","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w1"]}}]}"""))
+        assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("syncing", engine.state)
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "103"))
+        transport.deliver(obj("""{"lastSyncId":"103","actions":[{"syncId":"103","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        // Still the second strike: it waits 5 s rather than running at once.
+        assertEquals(3, transport.counts["bootstrapCount"])
+        time.advance(5000); assertEquals(4, transport.counts["bootstrapCount"]); assertEquals("103", engine.cursor)
+        engine.stop()
+    }
+
+    // Regression: a failed unsupported-action re-bootstrap stopped the engine with an error, its
+    // stream closed and its cursor below the action, so the client stayed stale for good.
+    @Test fun aFailedUnsupportedActionRebootstrapRetriesOnTheBackoff() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.errors["bootstrap"] = IOException("offline")
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals(2, transport.counts["bootstrapCount"]); assertEquals("100", engine.cursor)
+        assertIs<IOException>(engine.lastError)
+        transport.errors["bootstrap"] = IOException("still offline")
+        time.advance(5000); assertEquals(3, transport.counts["bootstrapCount"])
+        // Each failure is a strike: the next try waits 10 s.
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        time.advance(9999); assertEquals(3, transport.counts["bootstrapCount"])
+        time.advance(1); assertEquals(4, transport.counts["bootstrapCount"])
+        assertEquals("101", engine.cursor); assertEquals("syncing", engine.state)
+        engine.stop()
+    }
+
+    @Test fun aGroupChangeBesideAnUnsupportedActionQuarantinesAtOnce() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        // The backoff is armed; a plain unsupported action would now wait 5 s with rows visible.
+        transport.deliver(obj("""{"lastSyncId":"103","actions":[{"syncId":"102","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w2"]}},{"syncId":"103","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertTrue(engine.rows().isEmpty())
+        assertEquals(JsonPrimitive(true), engine.snapshot().meta["privacyPending"])
+        assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("101", engine.cursor)
+    }
+
     @Test fun aDeltaForAnUnregisteredModelIsSkipped() {
         val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
         val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
