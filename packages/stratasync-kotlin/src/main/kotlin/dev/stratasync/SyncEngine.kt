@@ -24,6 +24,12 @@ class BootstrapRequired : Exception("Server requires a new snapshot")
 internal const val UNSUPPORTED_ACTION_RETRY_BASE_MS = 5_000L
 internal const val UNSUPPORTED_ACTION_RETRY_MAX_MS = 300_000L
 internal const val UNSUPPORTED_ACTION_QUIET_RESET_MS = 2 * UNSUPPORTED_ACTION_RETRY_MAX_MS
+/**
+ * Wait before retrying a failed group-change re-bootstrap. The rows stay hidden until one lands,
+ * so it keeps trying while the run is alive. Matches the TypeScript client's
+ * GROUP_CHANGE_RETRY_DELAY_MS.
+ */
+internal const val GROUP_CHANGE_RETRY_DELAY_MS = 5_000L
 class AuthenticationRequired : Exception("Authentication required")
 
 /**
@@ -54,6 +60,8 @@ class SyncEngine(
     /** Bumped whenever the live stream is replaced or closed; fences its late packets. */
     private var streamEpoch = 0L
     private var unsupportedTimer: Cancellation? = null
+    /** Retries a failed re-bootstrap that a group change (or a pending quarantine) owes. */
+    private var groupChangeRetryTimer: Cancellation? = null
     /** An unsupported-action re-bootstrap is running; a failure retries it on the backoff. */
     private var unsupportedBootstrapInFlight = false
     private var unsupportedStrikes = 0
@@ -107,6 +115,7 @@ class SyncEngine(
         active = false; generation++; subscription?.cancel(); subscription = null
         batchTimer?.cancel(); batchTimer = null; retryTimer?.cancel(); retryTimer = null
         unsupportedTimer?.cancel(); unsupportedTimer = null; unsupportedBootstrapInFlight = false
+        groupChangeRetryTimer?.cancel(); groupChangeRetryTimer = null
         catchingUp = false; sending = false; seenOpen = false; buffered.clear(); state = "disconnected"
     }
 
@@ -167,11 +176,14 @@ class SyncEngine(
     /**
      * A re-bootstrap an unsupported action forced has nothing else to fall back on: the stream is
      * closed and the cursor sits below the action, so stopping here would leave the client stale
-     * for good. Retry it on the unsupported-action backoff instead. Any other failed bootstrap
-     * stops the engine, as before.
+     * for good. Retry it on the unsupported-action backoff instead. A re-bootstrap a group change
+     * owes is retried too, after [GROUP_CHANGE_RETRY_DELAY_MS], with the rows still hidden: the
+     * quarantine only lifts when one lands. Any other failed bootstrap stops the engine, as before.
      */
     private fun bootstrapFailed(error: Throwable) {
-        if (!unsupportedBootstrapInFlight || privacyHidden || error is AuthenticationRequired) { fail(error); return }
+        if (error is AuthenticationRequired) { fail(error); return }
+        if (privacyHidden) { groupChangeBootstrapFailed(error); return }
+        if (!unsupportedBootstrapInFlight) { fail(error); return }
         unsupportedBootstrapInFlight = false
         catchingUp = false; buffered.clear()
         lastError = error; state = "offline"
@@ -308,6 +320,18 @@ class SyncEngine(
         if (unsupportedBootstrapInFlight || privacyHidden) return
         catchingUp = false
         if (unsupportedTimer == null) scheduleUnsupportedBootstrap()
+    }
+
+    private fun groupChangeBootstrapFailed(error: Throwable) {
+        unsupportedBootstrapInFlight = false
+        catchingUp = false; buffered.clear()
+        lastError = error; state = "offline"
+        groupChangeRetryTimer?.cancel()
+        val epoch = generation
+        groupChangeRetryTimer = runtime.schedule(GROUP_CHANGE_RETRY_DELAY_MS) { synchronized(this) {
+            groupChangeRetryTimer = null
+            if (active && epoch == generation && privacyHidden) bootstrap()
+        } }
     }
 
     private fun scheduleUnsupportedBootstrap() {

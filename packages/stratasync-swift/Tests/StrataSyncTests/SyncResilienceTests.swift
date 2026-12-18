@@ -93,6 +93,17 @@ private func waitUntil(
     return await condition()
 }
 
+/// Records when the later update is queued and what the outbox held when the
+/// earlier update's rejection was returned.
+private actor RejectionProbe {
+    private(set) var cQueued = false
+    private(set) var outboxTitlesAtRejection: [String]?
+
+    func markCQueued() { cQueued = true }
+
+    func recordRejection(outboxTitles: [String]) { outboxTitlesAtRejection = outboxTitles }
+}
+
 private actor AsyncGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var isWaiting = false
@@ -637,10 +648,25 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
     @Test func rejectedEarlierUpdateReappliesLaterSameModelMutation() async throws {
         let storage = MockStorageAdapter()
         let transport = MockSyncTransport()
+        let probe = RejectionProbe()
         // The verdict follows the transaction, not its index: under load the
         // outbox can send the two updates in separate batches, and indexing
         // `transactions[1]` of a one-transaction batch crashed the test run.
+        // The batch that carries B holds its verdict until C is durably queued.
+        // Otherwise B could be rejected and rolled back before C exists, C would
+        // land on a clean row, and the final title would prove nothing.
         transport.mutateHandler = { batch in
+            let titles = batch.transactions.compactMap { $0.payload["title"] as? String }
+            if titles.contains("B") {
+                // Bounded so a regression fails the assertions below instead of hanging.
+                var waited = 0
+                while !(await probe.cQueued), waited < 3000 {
+                    try await Task.sleep(for: .milliseconds(1))
+                    waited += 1
+                }
+                let outbox = await storage.getOutbox().compactMap { $0.payload["title"] as? String }
+                await probe.recordRejection(outboxTitles: outbox)
+            }
             let results = batch.transactions.map { transaction in
                 transaction.payload["title"] as? String == "B"
                     ? TransactionResult(clientTxId: transaction.clientTxId, success: false, syncId: nil, error: "rejected")
@@ -660,9 +686,15 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         try await engine.update(modelName: TestRecord.modelName, id: "t1", changes: ["title": "B"])
         try await Task.sleep(for: .milliseconds(2))
         try await engine.update(modelName: TestRecord.modelName, id: "t1", changes: ["title": "C"])
+        await probe.markCQueued()
 
         #expect(await waitUntil { engine.lastError != nil })
         #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "t1")?["title"] as? String == "C")
+        // The scenario held: B's rejection arrived while C was still queued
+        // behind it, so "C" is the later mutation reapplied over B's rollback.
+        let outboxAtRejection = await probe.outboxTitlesAtRejection
+        #expect(outboxAtRejection?.contains("B") == true)
+        #expect(outboxAtRejection?.contains("C") == true)
     }
 
     @Test func accountBoundaryCancellationRequeuesWithoutRetryBurn() async throws {

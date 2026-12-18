@@ -211,6 +211,56 @@ class RecoveryTest {
         assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("101", engine.cursor)
     }
 
+    @Test fun aFailedGroupChangeRebootstrapRetriesAfterTheTypeScriptDelay() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.errors["bootstrap"] = java.io.IOException("offline")
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w2"]}}]}"""))
+        // The failure leaves the engine alive and the rows hidden, not stopped for good.
+        assertEquals("offline", engine.state); assertTrue(engine.lastError is java.io.IOException)
+        assertTrue(engine.rows().isEmpty()); assertEquals(2, transport.counts["bootstrapCount"])
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        time.advance(GROUP_CHANGE_RETRY_DELAY_MS - 1)
+        assertEquals(2, transport.counts["bootstrapCount"]); assertTrue(engine.rows().isEmpty())
+        time.advance(1)
+        assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("syncing", engine.state)
+        assertEquals("t1", engine.rows().single().string("id")); assertEquals("101", engine.cursor)
+        assertNull(engine.snapshot().meta["privacyPending"])
+    }
+
+    @Test fun aFailedGroupChangeRebootstrapBesideAnUnsupportedActionAlsoRetries() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.errors["bootstrap"] = java.io.IOException("offline")
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"101","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w2"]}},{"syncId":"102","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals("offline", engine.state); assertTrue(engine.rows().isEmpty())
+        transport.errors["bootstrap"] = java.io.IOException("still offline")
+        time.advance(GROUP_CHANGE_RETRY_DELAY_MS)
+        // A second failure schedules another retry on the same delay, rows still hidden.
+        assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("offline", engine.state); assertTrue(engine.rows().isEmpty())
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "102"))
+        time.advance(GROUP_CHANGE_RETRY_DELAY_MS)
+        assertEquals(4, transport.counts["bootstrapCount"]); assertEquals("syncing", engine.state)
+        assertEquals("t1", engine.rows().single().string("id")); assertEquals("102", engine.cursor)
+    }
+
+    @Test fun stopCancelsAPendingGroupChangeRetry() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val storage = MemorySyncStorage()
+        val engine = SyncEngine(models, storage, transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.errors["bootstrap"] = java.io.IOException("offline")
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w2"]}}]}"""))
+        engine.stop()
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        time.advance(GROUP_CHANGE_RETRY_DELAY_MS * 4)
+        assertEquals(2, transport.counts["bootstrapCount"]); assertEquals("disconnected", engine.state)
+        // The quarantine is durable, so the next start still owes the re-bootstrap.
+        assertTrue(engine.rows().isEmpty()); assertEquals(JsonPrimitive(true), storage.read().meta["privacyPending"])
+    }
+
     @Test fun aDeltaForAnUnregisteredModelIsSkipped() {
         val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
         val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
