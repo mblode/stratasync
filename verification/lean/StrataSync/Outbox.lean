@@ -25,6 +25,8 @@
     2. Ordered delivery across transient transport failures.
        BUG (fixed): a later mutation overtook an earlier one whose REST call
        failed, until the next reconnect. Counterexample + corrected model.
+       2c, liveness. BUG (fixed): the failed write waited for the next
+       mutation or reconnect. Counterexample + corrected model.
     3. At most one send per transaction across a reconnect drain racing the
        batch timer.
        BUG (fixed): the drain re-read the persisted outbox and resent
@@ -260,6 +262,107 @@ theorem fixed_create_before_update (steps : List OStep) (c u : Nat) (hcu : c < u
   rw [h] at hu ⊢
   simp only [List.mem_range] at hu
   simp [show c < d.length by omega, hu]
+
+/-! ### 2c. Liveness: a failed send retries itself
+
+`FixO` lets a flush fire at any time, but in the code a send happens only
+when a timer is scheduled: `queueTransaction` arms the batch timer, and the
+transport's own reconnect runs the replay. Model the timer explicitly.
+
+BUG (fixed): `handleTransportFailure` moved the batch to `retryBacklog` and
+scheduled nothing, so while the socket stayed up (no reconnect replay) the
+write waited for the next mutation, reconnect or restart. The fix schedules a
+backoff retry through the `SyncRuntime` timer (`scheduleRetry`).
+-/
+
+inductive TStep
+  | enqueue
+  /-- The scheduled timer fires and the send succeeds. -/
+  | fireOk
+  /-- The scheduled timer fires and `transport.mutate` throws. -/
+  | fireFail
+  | replay
+  deriving DecidableEq, Repr
+
+structure TO where
+  next : Nat
+  pending : List Nat
+  backlog : List Nat
+  delivered : List Nat
+  /-- A send is scheduled (batch timer or retry timer). -/
+  timer : Bool
+  deriving DecidableEq, Repr
+
+def TO.init : TO := ⟨0, [], [], [], false⟩
+
+/-- `retry`: whether a failed send schedules a retry (the fix). A timer that
+    is not scheduled cannot fire. -/
+def TO.step (retry : Bool) (s : TO) : TStep → TO
+  | .enqueue => { s with next := s.next + 1, pending := s.pending ++ [s.next], timer := true }
+  | .fireOk =>
+    if s.timer then
+      { s with pending := [], backlog := [], timer := false,
+               delivered := s.delivered ++ (s.backlog ++ s.pending) }
+    else s
+  | .fireFail =>
+    if s.timer then { s with pending := [], backlog := s.backlog ++ s.pending, timer := retry }
+    else s
+  | .replay => { s with backlog := [], delivered := s.delivered ++ s.backlog }
+
+def TO.run (retry : Bool) (steps : List TStep) : TO := steps.foldl (TO.step retry) TO.init
+
+/-- Original: create X fails while the socket stays up; nothing is scheduled. -/
+def bugStuckTrace : List TStep := [.enqueue, .fireFail]
+
+/-- The original outbox owes a write that no timer will ever send: only a new
+    mutation or a reconnect replay can move it. -/
+theorem bug_failed_send_stuck :
+    let s := TO.run false bugStuckTrace
+    s.backlog = [0] ∧ s.timer = false ∧
+      s.step false .fireOk = s ∧ s.step false .fireFail = s := by
+  decide
+
+/-- Fixed: whenever a write is owed, a send is scheduled. -/
+def TO.Live (s : TO) : Prop := s.timer = false → s.backlog = [] ∧ s.pending = []
+
+theorem TO.live_step (s : TO) (st : TStep) (h : s.Live) : (s.step true st).Live := by
+  cases st with
+  | enqueue => simp [TO.Live, TO.step]
+  | fireOk =>
+    by_cases hs : s.timer = true
+    · simp [TO.Live, TO.step, hs]
+    · simpa [TO.Live, TO.step, hs] using h
+  | fireFail =>
+    by_cases hs : s.timer = true
+    · simp [TO.Live, TO.step, hs]
+    · simpa [TO.Live, TO.step, hs] using h
+  | replay =>
+    intro ht
+    exact ⟨by simp [TO.step], by simpa [TO.step] using (h (by simpa [TO.step] using ht)).2⟩
+
+theorem TO.live_run (steps : List TStep) : (TO.run true steps).Live := by
+  unfold TO.run
+  suffices ∀ s : TO, s.Live → (steps.foldl (TO.step true) s).Live from
+    this _ (by simp [TO.Live, TO.init])
+  induction steps with
+  | nil => intro s h; exact h
+  | cons st rest ih => intro s h; exact ih _ (TO.live_step s st h)
+
+/-- **Fixed liveness**: after any interleaving of mutations, failed sends and
+    replays, one healthy firing of the scheduled timer delivers everything
+    owed, and leaves nothing behind. -/
+theorem fixed_failed_send_delivered (steps : List TStep) :
+    let s := TO.run true steps
+    let s' := s.step true .fireOk
+    s'.backlog = [] ∧ s'.pending = [] ∧
+      s'.delivered = s.delivered ++ (s.backlog ++ s.pending) := by
+  have h := TO.live_run steps
+  simp only [TO.step]
+  split
+  · simp
+  · next ht =>
+    have := h (by simpa using ht)
+    simp [this.1, this.2]
 
 /-! ## 3. At most one send per transaction: reconnect drain vs. batch timer
 

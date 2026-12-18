@@ -1,6 +1,8 @@
 // oxlint-disable max-classes-per-file -- test file with mock classes
 import { EventEmitter } from "node:events";
 
+import * as fc from "fast-check";
+
 import type { SyncAuthConfig, WebSocketHooks } from "../../src/config.js";
 import { BOOTSTRAP_REQUIRED_WS_MESSAGE } from "../../src/core/errors.js";
 import type { DeltaSubscriberLike } from "../../src/delta/delta-publisher.js";
@@ -1549,6 +1551,70 @@ describe(registerSyncWebsocket, () => {
         .map(
           (message) => (message.packet as { lastSyncId: string }).lastSyncId
         );
+
+    // Property form of the Lean statement `cross_process_never_skips`
+    // (verification/lean/StrataSync/Server.lean): whatever the publish order,
+    // with lost publishes, rolled-back ids and other groups' rows, the frames
+    // are strictly increasing and never skip a committed visible id at or
+    // below the last frame.
+    it("never skips or repeats a visible id, whatever the publish order", async () => {
+      const kind = fc.constantFrom("visible", "other", "rolledBack");
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(kind, { maxLength: 10, minLength: 1 }),
+          fc.array(fc.nat(), { maxLength: 10, minLength: 10 }),
+          fc.array(fc.boolean(), { maxLength: 10 }),
+          async (kinds, order, lost) => {
+            const rows = kinds.flatMap((rowKind, index) =>
+              rowKind === "rolledBack"
+                ? []
+                : [
+                    {
+                      groupId:
+                        rowKind === "visible" ? "workspace-1" : "workspace-2",
+                      id: BigInt(index + 1),
+                    },
+                  ]
+            );
+            const harness = setup({
+              getSyncActionsThrough: committedLog(rows),
+              resolveGroups: vi.fn().mockResolvedValue(["workspace-1"]),
+            });
+            await subscribeLive(harness);
+
+            // Publish the committed rows in a random order, dropping some.
+            const pending = [...rows];
+            let step = 0;
+            while (pending.length > 0) {
+              const [row] = pending.splice(order[step] % pending.length, 1);
+              if (!lost[step]) {
+                harness.deltaSubscriber.emit(
+                  { ...createLiveAction(String(row.id)), groupId: row.groupId },
+                  [row.groupId]
+                );
+              }
+              step += 1;
+              await flush();
+            }
+            for (let index = 0; index < 20; index += 1) {
+              await flush();
+            }
+
+            const sent = deliveredSyncIds(harness).map(BigInt);
+            for (let index = 1; index < sent.length; index += 1) {
+              expect(sent[index]).toBeGreaterThan(sent[index - 1]);
+            }
+            const last = sent.at(-1) ?? 0n;
+            const owed = rows
+              .filter((row) => row.groupId === "workspace-1" && row.id <= last)
+              .map((row) => row.id);
+            expect(sent).toEqual(owed);
+            expect(harness.socket.closeCalls).toHaveLength(0);
+          }
+        ),
+        { numRuns: Number(process.env.STRATASYNC_PROPERTY_RUNS ?? 200) }
+      );
+    });
 
     it("delivers a lower id whose publish from another process arrives after a higher one", async () => {
       // Process A commits 1, process B commits 2; B's publish reaches this

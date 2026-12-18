@@ -21,7 +21,7 @@ export interface TokenVerification {
   expired: boolean;
 }
 
-export const verifyTokenOrNull = async (
+const verifyTokenOrNull = async (
   auth: SyncAuthConfig,
   token: string
 ): Promise<TokenVerification> => {

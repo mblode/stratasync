@@ -59,7 +59,8 @@
     "test": "vitest run"
   },
   "devDependencies": {
-    "@stratasync/conformance": "*"
+    "@stratasync/conformance": "*",
+    "fast-check": "^5.0.1"
   },
   "engines": {
     "node": ">=22"

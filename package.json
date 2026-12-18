@@ -39,7 +39,7 @@
     "dev": "turbo run dev",
     "typecheck": "turbo run check-types",
     "test": "turbo run test",
-    "lint": "oxfmt --check . && oxlint $(git ls-files --cached --others --exclude-standard '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs')",
+    "lint": "oxfmt --check . && oxlint $(git ls-files --cached --others --exclude-standard '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs') && node scripts/check-runtime-seam.mjs",
     "lint:fix": "oxfmt --write . && oxlint --fix $(git ls-files --cached --others --exclude-standard '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs')",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",

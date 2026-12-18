@@ -1,3 +1,5 @@
+import * as fc from "fast-check";
+
 import type { AuthProvider, RetryConfig } from "../src/types";
 import { WebSocketManager } from "../src/websocket";
 
@@ -967,4 +969,113 @@ describe(WebSocketManager, () => {
 
     await manager.close();
   });
+});
+
+describe("WebSocketManager message fuzzing", () => {
+  // Frames a server must never send, or sends malformed: none may wedge the
+  // stream, throw out of the socket listener, or reach the subscriber as a
+  // packet with an id that is not a string-encoded integer.
+  const control = new Set(["error", "subscribed"]);
+  const frame = fc
+    .oneof(
+      fc.string(),
+      fc.json(),
+      fc
+        .record(
+          {
+            actions: fc.array(
+              fc.record(
+                {
+                  action: fc.oneof(
+                    fc.constantFrom("I", "U", "X"),
+                    fc.anything()
+                  ),
+                  id: fc.oneof(fc.stringMatching(/^\d{1,4}$/), fc.anything()),
+                  modelId: fc.oneof(fc.string(), fc.anything()),
+                  modelName: fc.oneof(fc.string(), fc.anything()),
+                },
+                { requiredKeys: [] }
+              )
+            ),
+            lastSyncId: fc.oneof(fc.stringMatching(/^\d{1,4}$/), fc.anything()),
+          },
+          { requiredKeys: [] }
+        )
+        .map((value) => JSON.stringify(value))
+    )
+    .filter((data) => {
+      try {
+        const parsed = JSON.parse(data) as { type?: unknown };
+        return !(
+          typeof parsed === "object" &&
+          parsed !== null &&
+          control.has(String(parsed.type))
+        );
+      } catch {
+        return true;
+      }
+    });
+
+  it("survives any garbage and still delivers the next valid packet", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(frame, { maxLength: 8 }), async (frames) => {
+        const manager = createManager();
+        const subscription = manager.subscribe({ afterSyncId: "0" });
+        const iterator = subscription[Symbol.asyncIterator]();
+        await flush();
+        const socket = lastSocket();
+        socket.simulateOpen();
+        await flush();
+        socket.simulateMessage(
+          JSON.stringify({ afterSyncId: "0", groups: [], type: "subscribed" })
+        );
+        await flush();
+
+        for (const data of frames) {
+          socket.simulateMessage(data);
+        }
+        const sentinel = {
+          actions: [
+            {
+              action: "I",
+              data: {},
+              id: "99999",
+              modelId: "m",
+              modelName: "Task",
+            },
+          ],
+          lastSyncId: "99999",
+        };
+        socket.simulateMessage(JSON.stringify(sentinel));
+        await flush();
+
+        for (let index = 0; index <= frames.length; index += 1) {
+          const next = await Promise.race([
+            iterator.next(),
+            // oxlint-disable-next-line avoid-new -- bound a wedged stream
+            new Promise<"wedged">((resolve) => {
+              setTimeout(() => resolve("wedged"), 50);
+            }),
+          ]);
+          expect(next).not.toBe("wedged");
+          const { value } = next as IteratorResult<{
+            actions: { id: string }[];
+            lastSyncId: string;
+          }>;
+          expect(value.lastSyncId).toMatch(/^\d+$/);
+          for (const action of value.actions) {
+            expect(action.id).toMatch(/^\d+$/);
+          }
+          if (value.lastSyncId === "99999") {
+            break;
+          }
+          expect(index).toBeLessThan(frames.length);
+        }
+
+        subscription.unsubscribe();
+        await manager.close();
+      }),
+      { numRuns: Number(process.env.STRATASYNC_PROPERTY_RUNS ?? 100) }
+    );
+  }, 600_000);
 });

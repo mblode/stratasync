@@ -63,3 +63,45 @@ jobs:
       - name: TypeScript driver verdict contract
         if: matrix.node == 22
         run: node scripts/check-driver-verdict.mjs -- node packages/client/dist/conformance/driver.js run
+
+  # The Postgres suite (real keyset pagination, delta reads, mutate dedup) is
+  # skipped by `pnpm run test`; this job is what makes it gate a merge.
+  postgres:
+    name: Postgres integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: strata_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Postgres suite
+        env:
+          STRATASYNC_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/strata_test
+        run: pnpm --filter @stratasync/server run test:postgres

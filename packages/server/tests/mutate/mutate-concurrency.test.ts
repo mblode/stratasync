@@ -94,6 +94,8 @@ const createSequencedDb = (options?: {
   dedupLookups?: Record<string, unknown>[][];
   /** Error thrown when a transaction inserts its sync action. */
   syncActionInsertError?: unknown;
+  /** Error thrown when a transaction inserts the model row. */
+  modelInsertError?: unknown;
 }) => {
   let nextId = 1n;
   let transactionChain: Promise<unknown> = Promise.resolve();
@@ -111,7 +113,9 @@ const createSequencedDb = (options?: {
         return {
           values(data: Record<string, unknown>) {
             if (table !== syncActions) {
-              return Promise.resolve();
+              return options?.modelInsertError
+                ? Promise.reject(options.modelInsertError)
+                : Promise.resolve();
             }
             return {
               returning() {
@@ -203,6 +207,63 @@ describe("MutateService concurrency", () => {
     });
     // The duplicate is not re-published.
     expect(onAction).not.toHaveBeenCalled();
+  });
+
+  // Regression: a resent INSERT racing its original loses on the model row's
+  // primary key before it reaches the sync action. It is still a duplicate.
+  const modelKeyViolation = () =>
+    new DrizzleQueryError(
+      "insert into tasks ...",
+      [],
+      Object.assign(
+        new Error(
+          'duplicate key value violates unique constraint "tasks_pkey"'
+        ),
+        { code: "23505", constraint_name: "tasks_pkey" }
+      )
+    );
+
+  it("treats a resend that loses on the model's key as a duplicate", async () => {
+    const db = createSequencedDb({
+      dedupLookups: [[], [{ id: 7n }]],
+      modelInsertError: modelKeyViolation(),
+    });
+    const dao = new SyncDao(db, { syncActions, syncGroupMemberships });
+    const service = new MutateService(db, dao, { Task: taskModel() });
+    const onAction = vi.fn();
+
+    const result = await service.mutate(
+      { groups: [], userId: "user-1" },
+      { batchId: "b", transactions: [insertTx("tx-1", "task-1")] },
+      onAction
+    );
+
+    expect(result.results[0]).toMatchObject({
+      clientTxId: "tx-1",
+      success: true,
+      syncId: "7",
+    });
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("still fails a key violation when the transaction never committed", async () => {
+    const db = createSequencedDb({
+      dedupLookups: [[], []],
+      modelInsertError: modelKeyViolation(),
+    });
+    const dao = new SyncDao(db, { syncActions, syncGroupMemberships });
+    const service = new MutateService(db, dao, { Task: taskModel() });
+
+    const result = await service.mutate(
+      { groups: [], userId: "user-1" },
+      { batchId: "b", transactions: [insertTx("tx-1", "task-1")] }
+    );
+
+    expect(result.success).toBeFalsy();
+    expect(result.results[0]).toMatchObject({
+      clientTxId: "tx-1",
+      success: false,
+    });
   });
 
   it("publishes committed sync actions in syncId order across concurrent requests", async () => {

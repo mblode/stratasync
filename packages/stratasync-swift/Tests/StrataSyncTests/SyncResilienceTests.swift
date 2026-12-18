@@ -1424,7 +1424,16 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
 
         let (orchestrator, modelStore) = makeOrchestrator(storage: storage, transport: transport)
         try await orchestrator.start(groups: ["ws-1"])
-        #expect(await waitUntil { transport.bootstrapCount == 1 && orchestrator.lastSyncId == "20" })
+        // `lastSyncId` reaches "20" inside the snapshot swap, before pending
+        // sanitation runs; the reconcile is done once the latch is cleared on
+        // disk (the last step), so wait for that before reading the outbox.
+        #expect(await waitUntil {
+            guard transport.bootstrapCount == 1, orchestrator.lastSyncId == "20" else {
+                return false
+            }
+            let meta = await storage.getMeta()
+            return !meta.groupChangePending
+        })
 
         let pending = await storage.getOutbox()
         #expect(pending.first { $0.clientTxId == revokedDelete.clientTxId }?.original == nil)

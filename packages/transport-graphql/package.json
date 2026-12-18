@@ -62,6 +62,9 @@
     "@stratasync/core": "*",
     "@stratasync/y-doc": "^2.6.0"
   },
+  "devDependencies": {
+    "fast-check": "^5.0.1"
+  },
   "engines": {
     "node": ">=22"
   }

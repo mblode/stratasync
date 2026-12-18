@@ -70,6 +70,18 @@ export interface OutboxManagerOptions {
 const isActiveTransaction = (tx: Transaction): boolean =>
   tx.state === "queued" || tx.state === "sent" || tx.state === "awaitingSync";
 
+/** First retry of a transport-failed send, doubled per failure up to the max. */
+const RETRY_BASE_DELAY_MS = 1000;
+const RETRY_MAX_DELAY_MS = 30_000;
+
+/** True when `later` was queued after `earlier` (outbox replay order). */
+const isQueuedAfter = (later: Transaction, earlier: Transaction): boolean => {
+  if (later.batchIndex !== undefined && earlier.batchIndex !== undefined) {
+    return later.batchIndex > earlier.batchIndex;
+  }
+  return later.createdAt > earlier.createdAt;
+};
+
 /**
  * Manages the outbox queue of pending transactions
  */
@@ -116,6 +128,14 @@ export class OutboxManager {
    * otherwise reject.
    */
   private retryBacklog: Transaction[] = [];
+
+  /**
+   * Retries transport-failed sends on a timer. Without it a failed POST with
+   * the socket still up left the write queued until the next local write,
+   * reconnect or restart, which may never come.
+   */
+  private cancelRetryTimer: CancelScheduled | null = null;
+  private retryAttempt = 0;
 
   /**
    * Tracks clientTxIds created by THIS runtime instance only.
@@ -518,6 +538,35 @@ export class OutboxManager {
       this.onTransactionStateChange?.(tx);
     }
     this.retryBacklog.push(...this.withoutDiscarded(transactions));
+    this.scheduleRetry();
+  }
+
+  /**
+   * Replays the persisted outbox after a backoff. Replay sends only unclaimed
+   * queued transactions, one job on the send queue, so a retry never sends a
+   * transaction another send already carries.
+   */
+  private scheduleRetry(): void {
+    if (this.cancelRetryTimer) {
+      return;
+    }
+    const delay = Math.min(
+      RETRY_BASE_DELAY_MS * 2 ** this.retryAttempt,
+      RETRY_MAX_DELAY_MS
+    );
+    this.retryAttempt += 1;
+    this.cancelRetryTimer = this.runtime.schedule(() => {
+      this.cancelRetryTimer = null;
+      // oxlint-disable-next-line prefer-await-to-then -- fire-and-forget pattern
+      this.processPendingTransactions().catch(() => {
+        // A failed retry reschedules itself through handleTransportFailure.
+      });
+    }, delay);
+  }
+
+  private clearRetryTimer(): void {
+    this.cancelRetryTimer?.();
+    this.cancelRetryTimer = null;
   }
 
   private async handleInvalidMutationBatch(
@@ -538,6 +587,7 @@ export class OutboxManager {
     );
 
     await this.adoptPersistedOriginal(rejectedTx);
+    await this.handOffSupersededOriginals(rejectedTx);
     rejectedTx.state = "failed";
     rejectedTx.lastError = error.message;
     await this.storage.updateOutboxTransaction(rejectedTx.clientTxId, {
@@ -589,6 +639,62 @@ export class OutboxManager {
     }
   }
 
+  /**
+   * A rejected update must not roll back a field that a later pending write
+   * to the same row has since set: that write's value is what the user sees
+   * and, if the server accepts it, what the server will hold. For each such
+   * field, the rejected transaction's original (the last value the server
+   * accepted) moves to the earliest later write that touches the field, so
+   * rolling that write back still restores the server's value. The rejected
+   * transaction keeps only the fields nothing later touched, which are the
+   * ones its rollback restores.
+   */
+  private async handOffSupersededOriginals(tx: Transaction): Promise<void> {
+    if (tx.action !== "U" || !tx.original) {
+      return;
+    }
+    const outbox = await this.storage.getOutbox();
+    const later = outbox
+      .filter(
+        (entry) =>
+          entry.clientTxId !== tx.clientTxId &&
+          entry.action === "U" &&
+          entry.modelName === tx.modelName &&
+          entry.modelId === tx.modelId &&
+          isActiveTransaction(entry) &&
+          isQueuedAfter(entry, tx)
+      )
+      .toSorted((a, b) => (isQueuedAfter(a, b) ? 1 : -1));
+    if (later.length === 0) {
+      return;
+    }
+
+    const superseded = new Set<string>();
+    for (const field of Object.keys(tx.original)) {
+      const successor = later.find((entry) =>
+        Object.hasOwn(entry.payload ?? {}, field)
+      );
+      if (!successor) {
+        continue;
+      }
+      successor.original = {
+        ...successor.original,
+        [field]: tx.original[field],
+      };
+      await this.storage.updateOutboxTransaction(successor.clientTxId, {
+        original: successor.original,
+      });
+      superseded.add(field);
+    }
+    const remaining = Object.fromEntries(
+      Object.entries(tx.original).filter(([field]) => !superseded.has(field))
+    );
+    tx.original = remaining;
+    await this.storage.updateOutboxTransaction(tx.clientTxId, {
+      original: remaining,
+    });
+  }
+
   private removeRejectedTransaction(tx: Transaction): Promise<void> {
     return this.discardTransaction(tx.clientTxId);
   }
@@ -623,6 +729,8 @@ export class OutboxManager {
     result: MutateResult,
     version: number
   ): Promise<void> {
+    // The server answered, so the transport works again.
+    this.retryAttempt = 0;
     const txMap = new Map(transactions.map((tx) => [tx.clientTxId, tx]));
     let highestSyncId: SyncId = result.lastSyncId ?? ZERO_SYNC_ID;
     for (const txResult of result.results) {
@@ -662,6 +770,7 @@ export class OutboxManager {
         }
       } else {
         await this.adoptPersistedOriginal(tx);
+        await this.handOffSupersededOriginals(tx);
         tx.state = "failed";
         tx.lastError = txResult.error ?? "Unknown error";
         tx.retryCount += 1;
@@ -926,6 +1035,8 @@ export class OutboxManager {
   dispose(): void {
     this.lifecycleVersion += 1;
     this.clearBatchTimer();
+    this.clearRetryTimer();
+    this.retryAttempt = 0;
     this.pendingBatch = [];
     this.localClientTxIds.clear();
     this.claimedTxIds.clear();
