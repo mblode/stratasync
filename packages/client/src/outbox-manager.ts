@@ -600,19 +600,12 @@ export class OutboxManager {
       (tx) => tx.clientTxId !== error.clientTxId
     );
 
-    await this.settleRejectedOriginal(rejectedTx);
-    rejectedTx.state = "failed";
-    rejectedTx.lastError = error.message;
-    await this.storage.updateOutboxTransaction(rejectedTx.clientTxId, {
-      lastError: rejectedTx.lastError,
-      state: "failed",
-    });
-    if (!this.isLifecycleCurrent(version)) {
-      return;
-    }
-    this.onTransactionRejected?.(rejectedTx);
-    await this.removeRejectedTransaction(rejectedTx);
-    if (!this.isLifecycleCurrent(version)) {
+    const rolledBack = await this.rejectTransaction(
+      rejectedTx,
+      { lastError: error.message, state: "failed" },
+      version
+    );
+    if (!(rolledBack && this.isLifecycleCurrent(version))) {
       return;
     }
     this.onTransactionStateChange?.(rejectedTx);
@@ -645,15 +638,41 @@ export class OutboxManager {
   }
 
   /**
-   * Fixes the rollback snapshot of a rejected transaction: the persisted
-   * (rebased) original, minus the fields a later pending write now owns.
-   * One critical section, so no rebase lands between the read and the
-   * write-back.
+   * Rejects `tx` in one originals-lock critical section: fixes its rollback
+   * snapshot (the persisted, rebased original minus the fields a later
+   * pending write now owns), records it as failed, rolls it back through
+   * `onTransactionRejected`, and removes it from the outbox.
+   *
+   * A rebase takes the same lock and skips a transaction no longer in the
+   * outbox, so it can never patch the original of a transaction being
+   * rejected: it runs either before (and the rollback reads its patch from
+   * storage) or after (and the transaction is gone). Releasing the lock any
+   * earlier let a rebase write the server's value into the stored original
+   * while the rollback restored the stale in-memory one.
+   *
+   * Holders of this lock only touch storage and the synchronous rollback, so
+   * this cannot deadlock with a send holding the state lock.
+   *
+   * With `version`, returns false without rolling back when that lifecycle
+   * ended while the failure was being recorded.
    */
-  private settleRejectedOriginal(tx: Transaction): Promise<void> {
+  private rejectTransaction(
+    tx: Transaction,
+    failure: Pick<Transaction, "lastError" | "state"> &
+      Partial<Pick<Transaction, "retryCount">>,
+    version?: number
+  ): Promise<boolean> {
     return this.withOriginalsLock(async () => {
       await this.adoptPersistedOriginal(tx);
       await this.handOffSupersededOriginals(tx);
+      Object.assign(tx, failure);
+      await this.storage.updateOutboxTransaction(tx.clientTxId, failure);
+      if (version !== undefined && !this.isLifecycleCurrent(version)) {
+        return false;
+      }
+      this.onTransactionRejected?.(tx);
+      await this.removeRejectedTransaction(tx);
+      return true;
     });
   }
 
@@ -802,17 +821,11 @@ export class OutboxManager {
           });
         }
       } else {
-        await this.settleRejectedOriginal(tx);
-        tx.state = "failed";
-        tx.lastError = txResult.error ?? "Unknown error";
-        tx.retryCount += 1;
-        await this.storage.updateOutboxTransaction(tx.clientTxId, {
-          lastError: tx.lastError,
-          retryCount: tx.retryCount,
+        await this.rejectTransaction(tx, {
+          lastError: txResult.error ?? "Unknown error",
+          retryCount: tx.retryCount + 1,
           state: "failed",
         });
-        this.onTransactionRejected?.(tx);
-        await this.removeRejectedTransaction(tx);
       }
 
       if (!this.isLifecycleCurrent(version)) {

@@ -290,15 +290,51 @@ describe.each<Mode>(["raw", "wire"])(
         expect(bootstraps()).toBe(4);
         expect(row()).toMatchObject({ sortOrder: 4 });
 
-        // A packet that applies ends the streak: the next failure
-        // re-bootstraps at once again.
+        // A packet that applies does not end the streak: the next failure
+        // still waits, now 20s.
         server.commit([{ data: { title: "ok" } }]);
         await settle();
         expect(row()).toMatchObject({ title: "ok" });
         server.commit([{ data: { sortOrder: 5 }, newer: true }]);
         await settle();
+        expect(bootstraps()).toBe(4);
+        await runtime.advance(19_999);
+        expect(bootstraps()).toBe(4);
+        await runtime.advance(1);
         expect(bootstraps()).toBe(5);
         expect(row()).toMatchObject({ sortOrder: 5, title: "ok" });
+
+        // Only a quiet spell with no unsupported action ends it: the next
+        // failure after ten quiet minutes re-bootstraps at once again.
+        await runtime.advance(10 * 60_000);
+        server.commit([{ data: { sortOrder: 6 }, newer: true }]);
+        await settle();
+        expect(bootstraps()).toBe(6);
+        expect(row()).toMatchObject({ sortOrder: 6 });
+      } finally {
+        await client.stop();
+      }
+    });
+
+    it("does not re-bootstrap once per unknown action mixed into ordinary writes", async () => {
+      const { bootstraps, client, row, server, unsupportedErrors } =
+        await setup(mode);
+      try {
+        expect(bootstraps()).toBe(1);
+        const rounds = 5;
+        for (let round = 0; round < rounds; round += 1) {
+          // An ordinary packet, then one with an action this client predates,
+          // with no time passing in between.
+          server.commit([{ data: { title: `w${round}` } }]);
+          await settle();
+          server.commit([{ data: { sortOrder: 100 + round }, newer: true }]);
+          await settle();
+        }
+        // Only the first unknown action re-bootstrapped at once; the rest
+        // wait out the backoff instead of a snapshot per action.
+        expect(bootstraps()).toBe(2);
+        expect(unsupportedErrors().length).toBeGreaterThanOrEqual(2);
+        expect(row()).toMatchObject({ sortOrder: 100 });
       } finally {
         await client.stop();
       }

@@ -4,9 +4,17 @@ import type {
   DeltaPacket,
   DeltaSubscription,
   SubscribeOptions,
+  SyncAction,
   SyncId,
 } from "@stratasync/core";
-import { isUnsupportedSyncActionError, maxSyncId } from "@stratasync/core";
+import {
+  compareSyncId,
+  isUnsupportedSyncActionError,
+  maxSyncId,
+  parseSyncAction,
+  parseSyncId as parseCoreSyncId,
+  ZERO_SYNC_ID,
+} from "@stratasync/core";
 
 import { parseDeltaPacket } from "./protocol.js";
 import type { AuthProvider, RetryConfig } from "./types.js";
@@ -669,36 +677,84 @@ export class WebSocketManager {
     let packet: DeltaPacket | null;
     try {
       packet = parseDeltaPacket(parsed);
-    } catch (error) {
-      // A well-formed action this build predates (a newer server) is not
-      // garbage to skip: the next packet's lastSyncId would move the client's
-      // cursor past it and its changes would be lost for good. Fail the
-      // stream so the client keeps its cursor and re-bootstraps; nothing
-      // after this packet reaches it. Malformed frames are still dropped.
-      if (isUnsupportedSyncActionError(error)) {
-        this.failSubscriptions(error);
-        return;
-      }
-      throw error;
+    } catch {
+      // Some action did not parse: sort it out per subscription.
+      this.deliverIrregularFrame(parsed);
+      return;
     }
     if (!packet) {
       return;
     }
 
     for (const subscription of this.subscriptions) {
+      if (!subscription.closed) {
+        WebSocketManager.deliver(subscription, packet);
+      }
+    }
+  }
+
+  private static deliver(
+    subscription: SubscriptionState,
+    packet: DeltaPacket
+  ): void {
+    subscription.lastSyncId = maxSyncId(
+      subscription.lastSyncId,
+      packet.lastSyncId
+    );
+    if (subscription.pending) {
+      subscription.pending.resolve({ done: false, value: packet });
+      subscription.pending = null;
+    } else {
+      subscription.queue.push(packet);
+    }
+  }
+
+  /**
+   * A delta frame in which some action did not parse. Each subscription
+   * judges it against its own cursor, the way the client's own check runs
+   * only after stale ids are filtered out:
+   *
+   * 1. An action this build predates (a newer server) with a sync id at or
+   *    below the subscription's cursor is stale, e.g. a leftover frame from
+   *    the subscription this one replaced. It is ignored: the client already
+   *    holds that position, and failing on it would force a needless
+   *    re-bootstrap.
+   * 2. Any other such action fails the subscription. It is not garbage to
+   *    skip: the next packet's lastSyncId would move the client's cursor past
+   *    it and its changes would be lost for good. Failing lets the client
+   *    keep its cursor and re-bootstrap; nothing after it reaches the client.
+   * 3. Otherwise a malformed action drops the frame, as before.
+   *
+   * An unsupported action wins over a malformed one wherever each sits in
+   * the frame, so `[X, garbage]` and `[garbage, X]` give the same result:
+   * dropping the frame would be the data-loss risk, failing costs only a
+   * re-bootstrap.
+   */
+  private deliverIrregularFrame(raw: unknown): void {
+    const frame = decodeIrregularFrame(raw);
+    if (!frame) {
+      return;
+    }
+    for (const subscription of this.subscriptions) {
       if (subscription.closed) {
         continue;
       }
-      subscription.lastSyncId = maxSyncId(
-        subscription.lastSyncId,
-        packet.lastSyncId
+      const fresh = frame.unsupported.find(
+        (error) => compareSyncId(error.syncId, subscription.lastSyncId) > 0
       );
-
-      if (subscription.pending) {
-        subscription.pending.resolve({ done: false, value: packet });
-        subscription.pending = null;
-      } else {
-        subscription.queue.push(packet);
+      if (fresh) {
+        this.subscriptions.delete(subscription);
+        WebSocketManager.failSubscription(subscription, fresh);
+        continue;
+      }
+      // A frame left with nothing but a position the subscription already
+      // holds tells it nothing.
+      if (
+        frame.packet &&
+        (frame.packet.actions.length > 0 ||
+          compareSyncId(frame.packet.lastSyncId, subscription.lastSyncId) > 0)
+      ) {
+        WebSocketManager.deliver(subscription, frame.packet);
       }
     }
   }
@@ -787,5 +843,103 @@ const readMessageData = async (
     return await data.text();
   }
 
+  return null;
+};
+
+interface UnsupportedActionError extends Error {
+  syncId: SyncId;
+}
+
+/**
+ * A delta frame `parseDeltaPacket` rejected, decoded action by action:
+ * `unsupported` holds every action this build predates, lowest sync id first,
+ * and `packet` the rest of the frame, or null when something else in it is
+ * malformed. Null when it is not a delta frame at all.
+ */
+const decodeIrregularFrame = (
+  raw: unknown
+): {
+  packet: DeltaPacket | null;
+  unsupported: UnsupportedActionError[];
+} | null => {
+  const shape = deltaFrameShape(raw);
+  if (!shape) {
+    return null;
+  }
+  const actions: SyncAction[] = [];
+  const unsupported: UnsupportedActionError[] = [];
+  let malformed = false;
+  for (const item of shape.items) {
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
+    try {
+      actions.push(parseSyncAction(item as Record<string, unknown>));
+    } catch (error) {
+      if (isUnsupportedSyncActionError(error)) {
+        unsupported.push(error as unknown as UnsupportedActionError);
+      } else {
+        malformed = true;
+      }
+    }
+  }
+  unsupported.sort((a, b) => compareSyncId(a.syncId, b.syncId));
+
+  let packet: DeltaPacket | null = null;
+  if (!malformed) {
+    try {
+      let lastSyncId: SyncId = ZERO_SYNC_ID;
+      if (shape.lastSyncId === undefined) {
+        for (const id of [
+          ...actions.map((action) => action.id),
+          ...unsupported.map((error) => error.syncId),
+        ]) {
+          lastSyncId = maxSyncId(lastSyncId, id);
+        }
+      } else {
+        lastSyncId = parseCoreSyncId(
+          shape.lastSyncId,
+          "Delta packet lastSyncId"
+        );
+      }
+      packet = { actions, lastSyncId };
+      if (typeof shape.hasMore === "boolean") {
+        packet.hasMore = shape.hasMore;
+      }
+    } catch {
+      packet = null;
+    }
+  }
+  return { packet, unsupported };
+};
+
+/** The action items of a delta frame, in the shapes `parseDeltaPacket` takes. */
+const deltaFrameShape = (
+  raw: unknown
+): { hasMore?: unknown; items: unknown[]; lastSyncId?: unknown } | null => {
+  if (Array.isArray(raw)) {
+    return { items: raw };
+  }
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const payload = raw as Record<string, unknown>;
+  if (
+    payload.type === "delta" &&
+    payload.packet &&
+    typeof payload.packet === "object"
+  ) {
+    return deltaFrameShape(payload.packet);
+  }
+  if (Array.isArray(payload.actions)) {
+    return {
+      hasMore: payload.hasMore,
+      items: payload.actions,
+      lastSyncId: payload.lastSyncId,
+    };
+  }
+  if (payload.action && payload.modelName && payload.modelId) {
+    return { items: [payload] };
+  }
   return null;
 };

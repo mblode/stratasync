@@ -1,6 +1,6 @@
 import {
   isUnsupportedSyncActionError,
-  parseDeltaPacket,
+  parseSyncAction,
 } from "@stratasync/core";
 import * as fc from "fast-check";
 
@@ -891,6 +891,106 @@ describe(WebSocketManager, () => {
     await manager.close();
   });
 
+  const openSubscription = async (afterSyncId: string) => {
+    const manager = createManager();
+    const subscription = manager.subscribe({ afterSyncId });
+    const iterator = subscription[Symbol.asyncIterator]();
+    await flush();
+    const socket = lastSocket();
+    socket.simulateOpen();
+    await flush();
+    socket.simulateMessage(
+      JSON.stringify({ afterSyncId, groups: [], type: "subscribed" })
+    );
+    await flush();
+    return { iterator, manager, socket };
+  };
+
+  // Regression: the transport failed the stream on an unsupported action
+  // before it looked at the cursor, so a leftover frame from the
+  // subscription this one replaced forced an extra re-bootstrap.
+  it("ignores an unsupported action at or below the subscription's cursor", async () => {
+    const { iterator, manager, socket } = await openSubscription("10");
+
+    // A leftover frame from before the cursor: nothing new in it.
+    socket.simulateMessage(deltaFrame("8", "X"));
+    // A frame mixing a stale unsupported action with a fresh write.
+    socket.simulateMessage(
+      JSON.stringify({
+        actions: [
+          { action: "X", data: {}, id: "10", modelId: "t1", modelName: "Task" },
+          { action: "U", data: {}, id: "11", modelId: "t1", modelName: "Task" },
+        ],
+        lastSyncId: "11",
+      })
+    );
+    socket.simulateMessage(deltaFrame("12", "U"));
+    await flush();
+
+    const first = await iterator.next();
+    expect(first.value).toMatchObject({
+      actions: [{ action: "U", id: "11" }],
+      lastSyncId: "11",
+    });
+    const second = await iterator.next();
+    expect(second.value).toMatchObject({
+      actions: [{ action: "U", id: "12" }],
+      lastSyncId: "12",
+    });
+
+    // Above the cursor, the same action still fails the stream.
+    socket.simulateMessage(deltaFrame("13", "X"));
+    await flush();
+    await expect(iterator.next()).rejects.toMatchObject({
+      action: "X",
+      code: "UNSUPPORTED_SYNC_ACTION",
+      syncId: "13",
+    });
+
+    await manager.close();
+  });
+
+  // Regression: the first action that failed to parse decided the frame, so
+  // [X, garbage] failed the stream while [garbage, X] was dropped and the
+  // next packet carried the cursor past X. The unsupported action wins in
+  // either order: dropping it is the data-loss risk.
+  it.each([
+    ["unsupported first", true],
+    ["garbage first", false],
+  ])(
+    "fails the stream on an unsupported action next to a malformed one (%s)",
+    async (_name, unsupportedFirst) => {
+      const { iterator, manager, socket } = await openSubscription("0");
+      const unsupported = {
+        action: "X",
+        data: {},
+        id: "6",
+        modelId: "t1",
+        modelName: "Task",
+      };
+      // No modelName: malformed, not a newer server's action.
+      const garbage = { action: "U", data: {}, id: "5", modelId: "t1" };
+      socket.simulateMessage(
+        JSON.stringify({
+          actions: unsupportedFirst
+            ? [unsupported, garbage]
+            : [garbage, unsupported],
+          lastSyncId: "6",
+        })
+      );
+      socket.simulateMessage(deltaFrame("7", "U"));
+      await flush();
+
+      await expect(iterator.next()).rejects.toMatchObject({
+        action: "X",
+        code: "UNSUPPORTED_SYNC_ACTION",
+        syncId: "6",
+      });
+
+      await manager.close();
+    }
+  );
+
   it("resolves a pending iterator when unsubscribe is called", async () => {
     const manager = createManager();
 
@@ -1021,6 +1121,57 @@ describe(WebSocketManager, () => {
   });
 });
 
+/** The action items of a delta frame, in the shapes the transport takes. */
+const frameItems = (raw: unknown): unknown[] => {
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  if (typeof raw !== "object" || raw === null) {
+    return [];
+  }
+  const payload = raw as Record<string, unknown>;
+  if (
+    payload.type === "delta" &&
+    payload.packet &&
+    typeof payload.packet === "object"
+  ) {
+    return frameItems(payload.packet);
+  }
+  if (Array.isArray(payload.actions)) {
+    return payload.actions;
+  }
+  if (payload.action && payload.modelName && payload.modelId) {
+    return [payload];
+  }
+  return [];
+};
+
+/**
+ * Sync ids of every well-formed action this build predates in a frame,
+ * whatever else the frame holds and in whatever order.
+ */
+const unsupportedSyncIds = (data: string): string[] => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return [];
+  }
+  return frameItems(parsed).flatMap((item) => {
+    if (typeof item !== "object" || item === null) {
+      return [];
+    }
+    try {
+      parseSyncAction(item as Record<string, unknown>);
+      return [];
+    } catch (error) {
+      return isUnsupportedSyncActionError(error)
+        ? [(error as unknown as { syncId: string }).syncId]
+        : [];
+    }
+  });
+};
+
 describe("WebSocketManager message fuzzing", () => {
   // Frames a server must never send, or sends malformed: none may wedge the
   // stream, throw out of the socket listener, or reach the subscriber as a
@@ -1066,7 +1217,7 @@ describe("WebSocketManager message fuzzing", () => {
       }
     });
 
-  it("survives any garbage and still delivers the next valid packet", async () => {
+  it("drops malformed frames without wedging, and fails only on an unsupported action above the cursor", async () => {
     await fc.assert(
       fc.asyncProperty(fc.array(frame, { maxLength: 8 }), async (frames) => {
         const manager = createManager();
@@ -1099,18 +1250,13 @@ describe("WebSocketManager message fuzzing", () => {
         socket.simulateMessage(JSON.stringify(sentinel));
         await flush();
 
-        // A frame holding a well-formed action this build predates is a
-        // newer server, not garbage: the stream must fail on it (so the
-        // client re-bootstraps) rather than skip it, and nothing after it may
-        // be delivered.
-        const unsupported = frames.some((data) => {
-          try {
-            parseDeltaPacket(JSON.parse(data));
-            return false;
-          } catch (error) {
-            return isUnsupportedSyncActionError(error);
-          }
-        });
+        // A well-formed action this build predates is a newer server, not
+        // garbage: above the cursor the stream must fail on it (so the client
+        // re-bootstraps) rather than skip it, wherever it sits in its frame,
+        // and nothing after it may be delivered. At or below the cursor it is
+        // stale and ignored.
+        const unsupportedIds = frames.flatMap(unsupportedSyncIds);
+        let cursor = "0";
 
         for (let index = 0; index <= frames.length; index += 1) {
           const next = await Promise.race([
@@ -1122,8 +1268,10 @@ describe("WebSocketManager message fuzzing", () => {
           ]);
           expect(next).not.toBe("wedged");
           if (typeof next === "object" && "error" in next) {
-            expect(unsupported).toBeTruthy();
             expect(isUnsupportedSyncActionError(next.error)).toBeTruthy();
+            const { syncId } = next.error as { syncId: string };
+            expect(unsupportedIds).toContain(syncId);
+            expect(BigInt(syncId)).toBeGreaterThan(BigInt(cursor));
             break;
           }
           const { value } = next as IteratorResult<{
@@ -1135,8 +1283,13 @@ describe("WebSocketManager message fuzzing", () => {
             expect(action.id).toMatch(/^\d+$/);
           }
           if (value.lastSyncId === "99999") {
-            expect(unsupported).toBeFalsy();
+            for (const syncId of unsupportedIds) {
+              expect(BigInt(syncId)).toBeLessThanOrEqual(BigInt(cursor));
+            }
             break;
+          }
+          if (BigInt(value.lastSyncId) > BigInt(cursor)) {
+            cursor = value.lastSyncId;
           }
           expect(index).toBeLessThan(frames.length);
         }

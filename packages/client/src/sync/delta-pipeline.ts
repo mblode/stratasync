@@ -108,14 +108,22 @@ const RESUBSCRIBE_DELAY_MS = 5000;
 const GROUP_CHANGE_RETRY_DELAY_MS = 5000;
 
 /**
- * Backoff for the re-bootstrap an unsupported action forces. The first one
- * runs at once. If the stream fails the same way again before any packet
- * applies (a server that keeps sending the action), each further one waits
- * this long, doubled per repeat up to the max, instead of re-bootstrapping in
- * a tight loop.
+ * Backoff for the re-bootstrap an unsupported action forces. Each one costs a
+ * full download, so it is rate-limited by time, not by how many packets went
+ * through in between: a newer server that mixes an unknown action into
+ * ordinary writes would otherwise drive every old client into one snapshot
+ * per unknown action. The first one runs at once; each further one waits this
+ * long, doubled per repeat up to the max.
  */
 const UNSUPPORTED_DELTA_RETRY_BASE_MS = 5000;
 const UNSUPPORTED_DELTA_RETRY_MAX_MS = 5 * 60_000;
+/**
+ * The backoff resets only after this long without an unsupported action. It
+ * is twice the max wait, so a server that keeps sending the action, even one
+ * per max-backoff bootstrap, never earns an immediate re-bootstrap again; a
+ * one-off action after a long quiet spell still converges at once.
+ */
+const UNSUPPORTED_DELTA_QUIET_RESET_MS = 2 * UNSUPPORTED_DELTA_RETRY_MAX_MS;
 
 /**
  * A membership change: a group was shared with this user (its history sits
@@ -203,10 +211,12 @@ export class DeltaPipeline {
   /** Retry of a failed group-change re-bootstrap; cleared on reset. */
   private cancelGroupChangeRetry: CancelScheduled | null = null;
   /**
-   * Re-bootstraps forced by an unsupported action since a packet last
-   * applied. Drives the backoff; see UNSUPPORTED_DELTA_RETRY_BASE_MS.
+   * Re-bootstraps forced by an unsupported action since the last quiet
+   * period. Drives the backoff; see UNSUPPORTED_DELTA_RETRY_BASE_MS.
    */
   private unsupportedDeltaStrikes = 0;
+  /** When an unsupported-action re-bootstrap was last requested. */
+  private lastUnsupportedDeltaAt: number | null = null;
   /** A backed-off unsupported-action re-bootstrap; cleared on reset. */
   private cancelUnsupportedDeltaBootstrap: CancelScheduled | null = null;
   private unsupportedDeltaBootstrapInFlight = false;
@@ -437,6 +447,14 @@ export class DeltaPipeline {
       this.scheduleGroupChangeBootstrap(runToken);
       return;
     }
+    const now = this.ctx.runtime.now();
+    if (
+      this.lastUnsupportedDeltaAt !== null &&
+      now - this.lastUnsupportedDeltaAt >= UNSUPPORTED_DELTA_QUIET_RESET_MS
+    ) {
+      this.unsupportedDeltaStrikes = 0;
+    }
+    this.lastUnsupportedDeltaAt = now;
     const strikes = this.unsupportedDeltaStrikes;
     this.unsupportedDeltaStrikes += 1;
     if (strikes === 0) {
@@ -1081,10 +1099,9 @@ export class DeltaPipeline {
       );
     });
 
+    // An applied packet does not reset the unsupported-action backoff: only
+    // a quiet period does (UNSUPPORTED_DELTA_QUIET_RESET_MS).
     const syncCursorAdvanced = await this.updateSyncMetadata(nextSyncId);
-    // A packet went through, so the stream works again: the next unsupported
-    // action re-bootstraps at once rather than after a backoff.
-    this.unsupportedDeltaStrikes = 0;
 
     this.emitModelChangeEvents(filteredPacket.actions, ownClientTxIds);
     await this.emitOutboxCount();
