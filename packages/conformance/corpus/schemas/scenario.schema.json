@@ -175,8 +175,8 @@
         "modelName": { "type": "string" },
         "modelId": { "type": "string" },
         "action": {
-          "enum": ["I", "U", "D", "A", "V", "Z"],
-          "description": "Insert, Update, Delete, Archive, unarchiVe. Z stands for an action letter a newer server added and no implementation knows: a client must apply none of its packet, keep its cursor and re-bootstrap."
+          "enum": ["I", "U", "D", "A", "V", "G", "S", "Z"],
+          "description": "Insert, Update, Delete, Archive, unarchiVe, and the group changes G and S (data.subscribedSyncGroups is the server's full authorized group list), on which a client applies none of the packet, hides cached rows unless the change provably only adds access, and re-bootstraps. Z stands for an action letter a newer server added and no implementation knows: a client must apply none of its packet, keep its cursor and re-bootstrap. A group change in the same packet wins over Z."
         },
         "data": { "type": ["object", "null"] },
         "groupId": { "type": "string" },

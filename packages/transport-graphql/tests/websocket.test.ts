@@ -991,6 +991,60 @@ describe(WebSocketManager, () => {
     }
   );
 
+  // Regression: a frame holding a revocation and an action this build
+  // predates failed whole on the unknown action, so the client never saw the
+  // revocation: no quarantine, and the revoked rows stayed on screen until a
+  // backed-off re-bootstrap. The group change now reaches the client, which
+  // quarantines and re-bootstraps on it.
+  it.each([
+    ["group change first", true],
+    ["unknown action first", false],
+  ])(
+    "delivers a group change that shares a frame with an unsupported action (%s)",
+    async (_name, groupChangeFirst) => {
+      const { iterator, manager, socket } = await openSubscription("0");
+      const revocation = {
+        action: "S",
+        data: { subscribedSyncGroups: ["w2"] },
+        id: groupChangeFirst ? "5" : "6",
+        modelId: "sync-groups",
+        modelName: "SyncGroup",
+      };
+      const unsupported = {
+        action: "X",
+        data: {},
+        id: groupChangeFirst ? "6" : "5",
+        modelId: "t1",
+        modelName: "Task",
+      };
+      socket.simulateMessage(
+        JSON.stringify({
+          actions: groupChangeFirst
+            ? [revocation, unsupported]
+            : [unsupported, revocation],
+          lastSyncId: "6",
+        })
+      );
+      await flush();
+
+      const first = await iterator.next();
+      expect(first.done).toBeFalsy();
+      expect(first.value).toMatchObject({
+        actions: [
+          {
+            action: "S",
+            data: { subscribedSyncGroups: ["w2"] },
+            id: revocation.id,
+          },
+        ],
+        lastSyncId: "6",
+      });
+      expect(first.value.actions).toHaveLength(1);
+
+      await manager.close();
+    }
+  );
+
   it("resolves a pending iterator when unsubscribe is called", async () => {
     const manager = createManager();
 

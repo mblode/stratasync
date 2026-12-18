@@ -1,0 +1,150 @@
+{
+  "id": "unsupported-action-retries-a-failed-rebootstrap",
+  "description": "The re-bootstrap an unsupported action forces can fail (here the network drops). The stream is closed and the cursor still sits below the action, so nothing else would ever bring the client up to date: it must retry, on the same backoff as a repeated unsupported action (5 s, doubling to 5 min), until a snapshot lands.",
+  "requires": ["bootstrap", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "expect",
+      "label": "steady state on the first snapshot",
+      "state": "syncing",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 1
+      }
+    },
+    {
+      "op": "transportError",
+      "kind": "network",
+      "on": "bootstrap"
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "101",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Newer",
+            "sortOrder": 2
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "101",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the first re-bootstrap runs at once and fails: nothing applied, cursor held",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 2
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ],
+      "storage": {
+        "lastSyncId": "100"
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 4999
+    },
+    {
+      "op": "expect",
+      "label": "the retry waits out the 5 s backoff",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 2
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 1
+    },
+    {
+      "op": "expect",
+      "label": "the retry converges",
+      "state": "syncing",
+      "cursor": "101",
+      "transport": {
+        "bootstrapCount": 3
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Newer",
+            "sortOrder": 2
+          }
+        }
+      ]
+    }
+  ]
+}

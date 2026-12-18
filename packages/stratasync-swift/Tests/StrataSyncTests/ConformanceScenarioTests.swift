@@ -193,7 +193,9 @@ struct ConformanceScenarioTests {
         "rebase-disjoint-fields-both-survive", "rebase-same-field-server-wins",
         "reconnect-backoff-closes-the-gap", "rejected-mutation-rolls-back",
         "schema-hash-mismatch-rebootstraps", "catchup-multipage-hasmore",
-        "unsupported-action-rebootstraps",
+        "unsupported-action-rebootstraps", "unsupported-action-at-or-below-cursor-is-stale",
+        "unsupported-action-retries-a-failed-rebootstrap",
+        "group-change-beside-unsupported-action-quarantines",
     ]
     nonisolated static let pending: Set<String> = []
 

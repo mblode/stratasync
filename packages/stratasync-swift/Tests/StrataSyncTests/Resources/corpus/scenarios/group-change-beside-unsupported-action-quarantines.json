@@ -1,0 +1,181 @@
+{
+  "id": "group-change-beside-unsupported-action-quarantines",
+  "description": "A packet holds both a group change (here S, which takes w1 away) and an action this client predates (Z). The group change wins: the client applies none of the packet, hides its cached rows and re-bootstraps at once, as it does for any group change, even while the unsupported-action backoff would make a plain re-bootstrap wait 5 s. Failing the packet on the unknown action alone would skip the quarantine and leave rows the user may no longer see on screen for up to the backoff. The snapshot carries the unknown action's effect as rows.",
+  "requires": ["bootstrap", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number"
+      }
+    },
+    {
+      "name": "SyncGroup",
+      "fields": {
+        "id": "id"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "expect",
+      "label": "steady state on the first snapshot",
+      "state": "syncing",
+      "cursor": "100",
+      "transport": {
+        "bootstrapCount": 1
+      }
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "101",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Seed",
+            "sortOrder": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "101",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "an unsupported action alone re-bootstraps at once; the next one would wait 5 s",
+      "state": "syncing",
+      "cursor": "101",
+      "transport": {
+        "bootstrapCount": 2
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Seed"
+          }
+        }
+      ]
+    },
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "103",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t2",
+          "fields": {
+            "id": "t2",
+            "workspaceId": "w2",
+            "title": "Shared",
+            "sortOrder": 3
+          }
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "103",
+        "actions": [
+          {
+            "syncId": "102",
+            "modelName": "SyncGroup",
+            "modelId": "sync-groups",
+            "action": "S",
+            "clientId": "other-client",
+            "data": {
+              "subscribedSyncGroups": ["w2"]
+            }
+          },
+          {
+            "syncId": "103",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "Z",
+            "clientId": "other-client",
+            "data": {
+              "sortOrder": 3
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the group change wins over the unknown action: no backoff, the re-bootstrap runs at once and the revoked row is gone",
+      "state": "syncing",
+      "cursor": "103",
+      "transport": {
+        "bootstrapCount": 3
+      },
+      "store": [
+        {
+          "model": "Task",
+          "id": "t2",
+          "fields": {
+            "title": "Shared"
+          }
+        }
+      ],
+      "storeAbsent": [
+        {
+          "model": "Task",
+          "id": "t1"
+        }
+      ]
+    }
+  ]
+}

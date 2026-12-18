@@ -755,6 +755,13 @@ open class SyncTransport {
     /// data, while failing on it costs only a re-bootstrap. Of several, the one
     /// with the highest sync ID is raised, so a caller that finds it at or below
     /// its cursor knows every one of them is stale.
+    ///
+    /// One exception: beside a group change (`G` or `S`) and no malformed
+    /// action, the unsupported actions are dropped instead of raised. A group
+    /// change may revoke access, so the orchestrator must see it and
+    /// quarantine at once; raising the unknown action would hide it behind an
+    /// unsupported-action backoff with the revoked rows still on screen. The
+    /// re-bootstrap the group change forces carries their effect as rows.
     private func parseActions(_ raw: [[String: Any]]) throws -> [SyncAction] {
         var actions: [SyncAction] = []
         var unsupported: SyncTransportError?
@@ -776,7 +783,8 @@ open class SyncTransport {
                 if malformed == nil { malformed = error }
             }
         }
-        if let unsupported { throw unsupported }
+        let holdsGroupChange = actions.contains(where: { $0.action == .group || $0.action == .syncGroup })
+        if let unsupported, malformed != nil || !holdsGroupChange { throw unsupported }
         if let malformed { throw malformed }
         return actions
     }

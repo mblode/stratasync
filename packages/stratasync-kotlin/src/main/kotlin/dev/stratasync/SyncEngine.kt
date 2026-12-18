@@ -24,6 +24,12 @@ class BootstrapRequired : Exception("Server requires a new snapshot")
 internal const val UNSUPPORTED_ACTION_RETRY_BASE_MS = 5_000L
 internal const val UNSUPPORTED_ACTION_RETRY_MAX_MS = 300_000L
 internal const val UNSUPPORTED_ACTION_QUIET_RESET_MS = 2 * UNSUPPORTED_ACTION_RETRY_MAX_MS
+/**
+ * Wait before retrying a failed group-change re-bootstrap. The rows stay hidden until one lands,
+ * so it keeps trying while the run is alive. Matches the TypeScript client's
+ * GROUP_CHANGE_RETRY_DELAY_MS.
+ */
+internal const val GROUP_CHANGE_RETRY_DELAY_MS = 5_000L
 class AuthenticationRequired : Exception("Authentication required")
 
 /**
@@ -54,6 +60,10 @@ class SyncEngine(
     /** Bumped whenever the live stream is replaced or closed; fences its late packets. */
     private var streamEpoch = 0L
     private var unsupportedTimer: Cancellation? = null
+    /** Retries a failed re-bootstrap that a group change (or a pending quarantine) owes. */
+    private var groupChangeRetryTimer: Cancellation? = null
+    /** An unsupported-action re-bootstrap is running; a failure retries it on the backoff. */
+    private var unsupportedBootstrapInFlight = false
     private var unsupportedStrikes = 0
     private var lastUnsupportedAt: Long? = null
     private val buffered = mutableListOf<JsonObject>()
@@ -90,10 +100,22 @@ class SyncEngine(
     /** Polling adapters may request catch-up; at most one fetch is active. */
     @Synchronized fun refresh() { if (active && !catchingUp) catchUp { flush() } }
 
+    /** Ends the run and, as the TypeScript client's reset does, forgets the unsupported-action backoff. */
     @Synchronized fun stop() {
+        halt()
+        unsupportedStrikes = 0; lastUnsupportedAt = null
+    }
+
+    /**
+     * Ends the run's callbacks and timers. Unlike [stop] it keeps the unsupported-action backoff:
+     * a group change or an error must not hand a server that keeps sending unknown actions a fresh
+     * immediate re-bootstrap. Only [stop] or ten quiet minutes reset it.
+     */
+    private fun halt() {
         active = false; generation++; subscription?.cancel(); subscription = null
         batchTimer?.cancel(); batchTimer = null; retryTimer?.cancel(); retryTimer = null
-        unsupportedTimer?.cancel(); unsupportedTimer = null; unsupportedStrikes = 0; lastUnsupportedAt = null
+        unsupportedTimer?.cancel(); unsupportedTimer = null; unsupportedBootstrapInFlight = false
+        groupChangeRetryTimer?.cancel(); groupChangeRetryTimer = null
         catchingUp = false; sending = false; seenOpen = false; buffered.clear(); state = "disconnected"
     }
 
@@ -143,12 +165,29 @@ class SyncEngine(
                         patch(tx, "status" to JsonPrimitive(if (present || authorizedInsert) "pending" else "withheld"))
                     } else checkpoint.outbox
                     persist(Checkpoint(response.rows, outbox, meta))
-                    privacyHidden = false
+                    privacyHidden = false; unsupportedBootstrapInFlight = false
                     catchingUp = false; retryAttempt = 0; state = "syncing"; lastError = null
                     if (drain() && active && epoch == generation) { connect(); flush() }
-                } catch (error: Throwable) { fail(error) }
-            }, onFailure = { fail(it) })
+                } catch (error: Throwable) { bootstrapFailed(error) }
+            }, onFailure = { bootstrapFailed(it) })
         } }
+    }
+
+    /**
+     * A re-bootstrap an unsupported action forced has nothing else to fall back on: the stream is
+     * closed and the cursor sits below the action, so stopping here would leave the client stale
+     * for good. Retry it on the unsupported-action backoff instead. A re-bootstrap a group change
+     * owes is retried too, after [GROUP_CHANGE_RETRY_DELAY_MS], with the rows still hidden: the
+     * quarantine only lifts when one lands. Any other failed bootstrap stops the engine, as before.
+     */
+    private fun bootstrapFailed(error: Throwable) {
+        if (error is AuthenticationRequired) { fail(error); return }
+        if (privacyHidden) { groupChangeBootstrapFailed(error); return }
+        if (!unsupportedBootstrapInFlight) { fail(error); return }
+        unsupportedBootstrapInFlight = false
+        catchingUp = false; buffered.clear()
+        lastError = error; state = "offline"
+        scheduleUnsupportedBootstrap()
     }
 
     private fun connect() {
@@ -216,6 +255,17 @@ class SyncEngine(
      */
     private fun receive(raw: JsonObject): Boolean {
         val decoded = Wire.lenientPacket(raw)
+        // A group change wins over an action this client predates in the same packet: it may
+        // revoke access, so the rows go into quarantine now rather than after an unsupported-action
+        // backoff, and the re-bootstrap it forces carries the unknown action's effect as rows.
+        // Like the decoder, a malformed action keeps the unsupported one in charge.
+        val groupChange = decoded.malformed == null && decoded.packet?.array("actions")?.any { it.jsonObject.string("action") in setOf("G", "S") } == true
+        if (groupChange) {
+            if (decoded.unsupported.isNotEmpty()) lastError = decoded.unsupported.first()
+            // Fence old callbacks before acquiring a replacement snapshot. The durable latch
+            // survives process death; retained outbox entries must be re-authorized by presence.
+            halt(); active = true; quarantine(); bootstrap(); return true
+        }
         // Judged after stale ids are set aside, as the TypeScript client does: a leftover frame
         // below the cursor must not force a re-bootstrap. An unsupported action wins over a
         // malformed one wherever each sits in the packet.
@@ -223,11 +273,6 @@ class SyncEngine(
         if (unsupported != null) { unsupportedAction(unsupported); return false }
         decoded.malformed?.let { throw it }
         val packet = requireNotNull(decoded.packet) { "Invalid delta packet" }
-        if (packet.array("actions").any { it.jsonObject.string("action") in setOf("G", "S") }) {
-            // Fence old callbacks before acquiring a replacement snapshot. The durable latch
-            // survives process death; retained outbox entries must be re-authorized by presence.
-            stop(); active = true; quarantine(); bootstrap(); return true
-        }
         if (privacyHidden) return true
         var base = checkpoint.rows
         var outbox = checkpoint.outbox
@@ -266,19 +311,40 @@ class SyncEngine(
      */
     private fun unsupportedAction(error: UnsupportedSyncAction) {
         subscription?.cancel(); subscription = null; streamEpoch++
-        buffered.clear(); catchingUp = false
+        buffered.clear()
         lastError = error
-        if (unsupportedTimer != null) return
+        // One re-bootstrap at a time: the one already pending or running converges this action
+        // too, so the same action seen twice (live stream and catch-up) is one strike, not two.
+        // So does a group-change re-bootstrap, which also keeps its quarantine.
+        // A running bootstrap owns catchingUp.
+        if (unsupportedBootstrapInFlight || privacyHidden) return
+        catchingUp = false
+        if (unsupportedTimer == null) scheduleUnsupportedBootstrap()
+    }
+
+    private fun groupChangeBootstrapFailed(error: Throwable) {
+        unsupportedBootstrapInFlight = false
+        catchingUp = false; buffered.clear()
+        lastError = error; state = "offline"
+        groupChangeRetryTimer?.cancel()
+        val epoch = generation
+        groupChangeRetryTimer = runtime.schedule(GROUP_CHANGE_RETRY_DELAY_MS) { synchronized(this) {
+            groupChangeRetryTimer = null
+            if (active && epoch == generation && privacyHidden) bootstrap()
+        } }
+    }
+
+    private fun scheduleUnsupportedBootstrap() {
         val now = runtime.now()
         if (lastUnsupportedAt?.let { now - it >= UNSUPPORTED_ACTION_QUIET_RESET_MS } == true) unsupportedStrikes = 0
         lastUnsupportedAt = now
         val strikes = unsupportedStrikes++
-        if (strikes == 0) { bootstrap(); return }
+        if (strikes == 0) { unsupportedBootstrapInFlight = true; bootstrap(); return }
         val wait = minOf(UNSUPPORTED_ACTION_RETRY_BASE_MS shl minOf(strikes - 1, 16), UNSUPPORTED_ACTION_RETRY_MAX_MS)
         val epoch = generation
         unsupportedTimer = runtime.schedule(wait) { synchronized(this) {
             unsupportedTimer = null
-            if (active && epoch == generation) bootstrap()
+            if (active && epoch == generation) { unsupportedBootstrapInFlight = true; bootstrap() }
         } }
     }
 
@@ -326,7 +392,7 @@ class SyncEngine(
         privacyHidden = true
         persist(checkpoint.copy(meta = patch(checkpoint.meta, "privacyPending" to JsonPrimitive(true))))
     }
-    private fun fail(error: Throwable) { stop(); lastError = error; state = "error" }
+    private fun fail(error: Throwable) { halt(); lastError = error; state = "error" }
     private fun persist(next: Checkpoint) { storage.commit(next); checkpoint = next }
     private fun apply(rows: List<JsonObject>, model: String, id: String, code: String, data: JsonObject): List<JsonObject> {
         val index = rows.indexOfFirst { it.string("model") == model && it.string("id") == id }
