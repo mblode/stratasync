@@ -1,7 +1,6 @@
 ---
 "@stratasync/core": patch
 "@stratasync/transport-graphql": patch
-"@stratasync/conformance": patch
 ---
 
 Close gaps in how clients recover from an action they predate:
