@@ -1,25 +1,102 @@
-import { maxSyncId, parseSyncId, ZERO_SYNC_ID } from "../sync/sync-id.js";
+import {
+  compareSyncId,
+  maxSyncId,
+  parseSyncId,
+  ZERO_SYNC_ID,
+} from "../sync/sync-id.js";
 import type { DeltaPacket, SyncAction, SyncActionType } from "../sync/types.js";
 
+/** `code` of {@link UnsupportedSyncActionError}. */
+export const UNSUPPORTED_SYNC_ACTION = "UNSUPPORTED_SYNC_ACTION";
+
 /**
- * Narrows a wire action letter to `SyncActionType`. The accepted set is the
- * eight documented on that type, not the five row-carrying ones — see its doc
- * comment for why `"C"`, `"G"` and `"S"` belong here.
+ * A delta carried a well-formed action this build cannot apply: an action
+ * letter newer than it (a newer server). Unlike a malformed action this is not
+ * garbage to skip. The packet holds real changes, so skipping it and taking a
+ * later packet's cursor loses them for good. A client must apply none of the
+ * packet, keep its cursor, and re-bootstrap: a bootstrap returns rows, not
+ * actions, so an older client still converges with a newer server.
  */
-const normalizeAction = (action: string): SyncActionType => {
-  if (
-    action === "I" ||
-    action === "U" ||
-    action === "D" ||
-    action === "A" ||
-    action === "V" ||
-    action === "C" ||
-    action === "G" ||
-    action === "S"
-  ) {
-    return action;
+export class UnsupportedSyncActionError extends Error {
+  readonly code = UNSUPPORTED_SYNC_ACTION;
+  readonly action: string;
+  readonly syncId: string;
+  readonly modelName: string;
+  readonly modelId: string;
+
+  constructor(action: {
+    action: string;
+    syncId: string;
+    modelName: string;
+    modelId: string;
+  }) {
+    super(
+      `Unknown action: ${action.action} (${action.modelName}:${action.modelId} at sync id ${action.syncId}). ` +
+        "This client predates it: apply none of the packet, keep the cursor and re-bootstrap."
+    );
+    this.name = "UnsupportedSyncActionError";
+    this.action = action.action;
+    this.syncId = action.syncId;
+    this.modelName = action.modelName;
+    this.modelId = action.modelId;
   }
-  throw new Error(`Unknown action: ${action}`);
+}
+
+/**
+ * Matches by `code`, not `instanceof`, so it holds across duplicated copies
+ * of this package and for errors a transport rebuilt.
+ */
+export const isUnsupportedSyncActionError = (
+  error: unknown
+): error is Error & { code: typeof UNSUPPORTED_SYNC_ACTION } =>
+  error instanceof Error &&
+  "code" in error &&
+  error.code === UNSUPPORTED_SYNC_ACTION;
+
+const SYNC_ACTION_TYPES: ReadonlySet<string> = new Set<SyncActionType>([
+  "I",
+  "U",
+  "D",
+  "A",
+  "V",
+  "C",
+  "G",
+  "S",
+]);
+
+/**
+ * Whether this build can apply a wire action letter. The accepted set is the
+ * eight documented on `SyncActionType`, not the five row-carrying ones — see
+ * its doc comment for why `"C"`, `"G"` and `"S"` belong here.
+ */
+export const isSupportedSyncActionType = (
+  action: string
+): action is SyncActionType => SYNC_ACTION_TYPES.has(action);
+
+/**
+ * Narrows a decoded action's letter, telling a newer server's action apart
+ * from garbage. Only an action that is otherwise well formed reads as a newer
+ * server's ({@link UnsupportedSyncActionError}); an empty letter, an empty
+ * model or a zero id is garbage, as before.
+ */
+const narrowAction = (decoded: {
+  action: string;
+  syncId: string;
+  modelName: string;
+  modelId: string;
+}): SyncActionType => {
+  if (isSupportedSyncActionType(decoded.action)) {
+    return decoded.action;
+  }
+  if (
+    decoded.action === "" ||
+    decoded.modelName === "" ||
+    decoded.modelId === "" ||
+    compareSyncId(decoded.syncId, ZERO_SYNC_ID) <= 0
+  ) {
+    throw new Error(`Unknown action: ${decoded.action}`);
+  }
+  throw new UnsupportedSyncActionError(decoded);
 };
 
 /**
@@ -66,6 +143,12 @@ export const parseSyncAction = (raw: Record<string, unknown>): SyncAction => {
   if (typeof actionRaw !== "string") {
     throw new TypeError("Sync action is missing action");
   }
+  const action = narrowAction({
+    action: actionRaw,
+    modelId,
+    modelName,
+    syncId: parsedSyncId,
+  });
 
   const createdAtRaw = raw.createdAt;
   let createdAt: Date | undefined;
@@ -90,7 +173,7 @@ export const parseSyncAction = (raw: Record<string, unknown>): SyncAction => {
       : {};
 
   const result: SyncAction = {
-    action: normalizeAction(actionRaw),
+    action,
     data,
     id: parsedSyncId,
     modelId,

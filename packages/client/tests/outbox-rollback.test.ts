@@ -209,6 +209,47 @@ class CloningStorage implements StorageAdapter {
   }
 }
 
+/**
+ * Copying storage that can hold one outbox write until the test releases it,
+ * to pin an interleaving between a rebase and a rejection hand-off.
+ */
+class GatedStorage extends CloningStorage {
+  private gate: {
+    match: (clientTxId: string, updates: Partial<Transaction>) => boolean;
+    reached: () => void;
+    released: Promise<null>;
+  } | null = null;
+
+  holdOutboxWrite(
+    match: (clientTxId: string, updates: Partial<Transaction>) => boolean
+  ): { reached: Promise<null>; release: () => void } {
+    const reached = Promise.withResolvers<null>();
+    const released = Promise.withResolvers<null>();
+    this.gate = {
+      match,
+      reached: () => reached.resolve(null),
+      released: released.promise,
+    };
+    return {
+      reached: reached.promise,
+      release: () => released.resolve(null),
+    };
+  }
+
+  override async updateOutboxTransaction(
+    clientTxId: string,
+    updates: Partial<Transaction>
+  ): Promise<void> {
+    const { gate } = this;
+    if (gate?.match(clientTxId, updates)) {
+      this.gate = null;
+      gate.reached();
+      await gate.released;
+    }
+    await super.updateOutboxTransaction(clientTxId, updates);
+  }
+}
+
 class AsyncQueue<T> implements AsyncIterable<T> {
   private readonly items: T[] = [];
   private readonly resolvers: ((result: IteratorResult<T>) => void)[] = [];
@@ -420,8 +461,10 @@ const reject = (held: HeldMutation, error: string): void => {
   });
 };
 
-const setup = (options: { rebaseStrategy?: "client-wins" } = {}) => {
-  const storage = new CloningStorage();
+const setup = (
+  options: { batchDelay?: number; rebaseStrategy?: "client-wins" } = {}
+) => {
+  const storage = new GatedStorage();
   const transport = new HoldingTransport(seedRows);
   const client = createSyncClient({
     // Batched: the timer sends outside the state lock, so a delta can be
@@ -441,6 +484,15 @@ const setup = (options: { rebaseStrategy?: "client-wins" } = {}) => {
 
 const title = (client: ReturnType<typeof createSyncClient>): unknown =>
   client.getCached<Record<string, unknown>>("Task", "task-1")?.title;
+
+const priority = (client: ReturnType<typeof createSyncClient>): unknown =>
+  client.getCached<Record<string, unknown>>("Task", "task-1")?.priority;
+
+const settle = (): Promise<void> =>
+  // oxlint-disable-next-line avoid-new -- wait on a real timer tick
+  new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
 
 describe("outbox rollback", () => {
   it("rolls a rejected in-flight update back to its rebased original under copying storage", async () => {
@@ -592,6 +644,84 @@ describe("outbox rollback", () => {
       // The old rollback re-inserted `original` ({ title: "Seed" }) as a
       // ghost row with none of the model's other fields.
       expect(client.getCached("Task", "task-1")).toBeNull();
+    } finally {
+      transport.release();
+      await client.stop();
+    }
+  });
+});
+
+describe("outbox original hand-off", () => {
+  // Regression: the rejection hand-off and the rebase each read the outbox
+  // and wrote a whole `original` back without a lock. A rebase that read
+  // before the hand-off and wrote after it put back the pre-hand-off title,
+  // so rejecting the later write restored "B", a value the server never held.
+  it("keeps a handed-off original when a rebase of another field runs concurrently", async () => {
+    const { client, events, storage, transport } = setup({ batchDelay: 50 });
+    try {
+      await client.start();
+      // tx_1: title A -> B. tx_2: title B -> C, and priority 1 -> 2, so the
+      // rebase below folds the server's priority into tx_2's original.
+      await client.update("Task", "task-1", { title: "B" });
+      await client.update("Task", "task-1", { priority: 2, title: "C" });
+      await waitUntil(() => transport.held.length === 1, "no send");
+      const [held] = transport.held;
+      const [tx1, tx2] = held?.batch.transactions ?? [];
+      if (!(held && tx1 && tx2)) {
+        throw new Error("Expected one batch carrying both writes");
+      }
+
+      // The rebase reads tx_2's original and stalls before writing it back.
+      const rebaseWrite = storage.holdOutboxWrite(
+        (clientTxId, updates) =>
+          clientTxId === tx2.clientTxId &&
+          (updates.original as Record<string, unknown> | undefined)
+            ?.priority === 5
+      );
+      const synced = waitForSync(client, "20");
+      transport.emitDelta({
+        actions: [
+          {
+            action: "U",
+            clientId: "other-client",
+            data: { id: "task-1", priority: 5 },
+            id: "20",
+            modelId: "task-1",
+            modelName: "Task",
+          },
+        ],
+        lastSyncId: "20",
+      });
+      await rebaseWrite.reached;
+
+      // tx_1 is rejected meanwhile; the server says nothing about tx_2, so
+      // it is requeued and sent again.
+      held.respond({
+        results: [
+          { clientTxId: tx1.clientTxId, error: "forbidden", success: false },
+        ],
+        success: false,
+      });
+      await settle();
+      rebaseWrite.release();
+      await synced;
+      await waitUntil(
+        () => events.some((e) => e.type === "mutationRejected"),
+        "tx_1 not rejected"
+      );
+      expect(title(client)).toBe("C");
+
+      await waitUntil(() => transport.held.length === 2, "tx_2 not resent");
+      const [, resent] = transport.held;
+      if (!resent) {
+        throw new Error("Expected tx_2 to be resent");
+      }
+      reject(resent, "forbidden");
+      await waitUntil(() => title(client) !== "C", "tx_2 not rolled back");
+
+      // A: the last title the server accepted. Priority keeps the server's 5.
+      expect(title(client)).toBe("Seed");
+      expect(priority(client)).toBe(5);
     } finally {
       transport.release();
       await client.stop();

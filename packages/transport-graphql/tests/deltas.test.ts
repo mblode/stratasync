@@ -320,6 +320,47 @@ describe("delta fetching", () => {
     ).rejects.toThrow("Sync action syncId/id must be a string");
   });
 
+  it("surfaces an action this client cannot apply without retrying", async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          actions: [
+            {
+              action: "I",
+              data: {},
+              id: "6",
+              modelId: "t1",
+              modelName: "Task",
+            },
+            {
+              action: "X",
+              data: {},
+              id: "7",
+              modelId: "t2",
+              modelName: "Task",
+            },
+          ],
+          lastSyncId: "7",
+        })
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      fetchDeltas({
+        afterSyncId: "5",
+        auth: createAuthProvider(null),
+        retryConfig: { baseDelay: 0, jitter: 0, maxDelay: 0, maxRetries: 3 },
+        syncEndpoint: SYNC_ENDPOINT,
+      })
+    ).rejects.toMatchObject({
+      action: "X",
+      code: "UNSUPPORTED_SYNC_ACTION",
+      syncId: "7",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("surfaces bootstrap-required errors without retrying", async () => {
     const fetchMock = vi.fn().mockImplementation(() =>
       Promise.resolve(

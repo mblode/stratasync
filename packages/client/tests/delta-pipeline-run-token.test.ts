@@ -270,6 +270,25 @@ describe("DeltaPipeline continuations are bound to their run", () => {
     expect(harness.states).toEqual([]);
   });
 
+  // Regression: the re-bootstrap resume awaited the outbox replay before it
+  // reopened the stream, so a failed replay left the client with no delta
+  // stream and no server changes until the connection changed again.
+  it("reopens the stream after a re-bootstrap whose outbox replay fails", async () => {
+    const replayError = new Error("outbox replay failed");
+    const harness = createHarness({
+      processOutboxTransactions: () => Promise.reject(replayError),
+    });
+
+    await harness.pipeline.handleBootstrapRequired(bootstrapRequired(), null);
+
+    await vi.waitFor(() => {
+      expect(harness.subscribeCalls).toEqual([1]);
+    });
+    expect(harness.errors).toEqual([replayError]);
+    expect(harness.openStreams()).toBe(1);
+    expect(harness.states).toEqual([{ state: "syncing", token: 1 }]);
+  });
+
   it("resumes the stream in the same run after a re-bootstrap", async () => {
     const harness = createHarness({});
 

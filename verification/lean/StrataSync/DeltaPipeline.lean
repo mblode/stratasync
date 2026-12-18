@@ -14,6 +14,9 @@
        applied actions are exactly the server log up to the cursor, in order,
        with no duplicates and no skips. Group-change latch and bootstrap
        included. Plus the contract this relies on (contiguous sources).
+       BUG (fixed): a transport dropped a packet holding an action the
+       client predates, breaking that contract; the stream now fails and
+       the client re-bootstraps.
     4. Crash safety: the persisted cursor never passes durably written rows,
        and the in-memory cursor never passes the identity maps.
        BUG (fixed): the cursor was advanced before the identity-map batch,
@@ -504,6 +507,26 @@ theorem noncontiguous_source_skips :
     let s1 := applyPacket s0 (window L 2 3) 3
     let s2 := applyPacket s1 (window L 0 2) 2
     s2.applied = [3] ∧ s2.cursor = 3 := by decide
+
+/-- BUG (fixed): a packet holding an action the client predates (a newer
+server) was dropped by the transport, and the next packet's `lastSyncId`
+carried the cursor past it. Dropping a packet makes the stream a
+non-contiguous source: packet (0,2] is lost, (2,3] applies, and ids 1 and 2
+are never fetched again. -/
+theorem bug_dropped_unsupported_packet_skips :
+    let L := [1, 2, 3]
+    let s0 : St := { cursor := 0, applied := [], latched := false }
+    let s1 := applyPacket s0 (window L 2 3) 3
+    s1.applied = [3] ∧ s1.cursor = 3 := by decide
+
+/-- Fixed: the stream fails on that packet instead, so it has no `apply`
+event, nothing after it is delivered, and the cursor holds. The re-bootstrap
+is `Ev.bootstrap` at the server head, which `ingestion_exactly_once` already
+covers for every interleaving; here, concretely, nothing is lost. -/
+theorem unsupported_packet_rebootstrap_converges :
+    let L := [1, 2, 3]
+    let s := (run L 0 (init 0) [.produce 0 2, .bootstrap 3]).st
+    s.applied = [1, 2, 3] ∧ s.cursor = 3 := by decide
 
 /-! ## 4. Crash safety of `applyDeltaPacket`
 

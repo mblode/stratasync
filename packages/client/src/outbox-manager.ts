@@ -21,6 +21,7 @@ import {
   ZERO_SYNC_ID,
 } from "@stratasync/core";
 
+import { AsyncQueue } from "./internal/async-queue.js";
 import type { StorageAdapter, TransportAdapter } from "./types.js";
 
 interface InvalidMutationBatchError extends Error {
@@ -136,6 +137,19 @@ export class OutboxManager {
    */
   private cancelRetryTimer: CancelScheduled | null = null;
   private retryAttempt = 0;
+
+  /**
+   * Serializes every read-modify-write of a pending transaction's `original`:
+   * the rejection hand-off here and the rebase in `DeltaPipeline`. Each reads
+   * the outbox and writes whole `original` objects back, so without it a
+   * rebase that read before a hand-off and wrote after it put back the value
+   * the hand-off had just replaced, and a later rejection restored that.
+   *
+   * Not the orchestrator's state lock: a mutation holds that lock while an
+   * unbatched send awaits its mutate result, so taking it here would
+   * deadlock. Holders of this lock only touch storage.
+   */
+  private readonly originalsLock = new AsyncQueue();
 
   /**
    * Tracks clientTxIds created by THIS runtime instance only.
@@ -586,8 +600,7 @@ export class OutboxManager {
       (tx) => tx.clientTxId !== error.clientTxId
     );
 
-    await this.adoptPersistedOriginal(rejectedTx);
-    await this.handOffSupersededOriginals(rejectedTx);
+    await this.settleRejectedOriginal(rejectedTx);
     rejectedTx.state = "failed";
     rejectedTx.lastError = error.message;
     await this.storage.updateOutboxTransaction(rejectedTx.clientTxId, {
@@ -620,6 +633,28 @@ export class OutboxManager {
     if (remainingTransactions.length > 0) {
       await this.sendBatch(remainingTransactions, version);
     }
+  }
+
+  /**
+   * Runs `operation` while no other read-modify-write of a pending
+   * transaction's `original` runs. `DeltaPipeline` rebases originals through
+   * this; see `originalsLock`.
+   */
+  withOriginalsLock<T>(operation: () => Promise<T>): Promise<T> {
+    return this.originalsLock.run(operation);
+  }
+
+  /**
+   * Fixes the rollback snapshot of a rejected transaction: the persisted
+   * (rebased) original, minus the fields a later pending write now owns.
+   * One critical section, so no rebase lands between the read and the
+   * write-back.
+   */
+  private settleRejectedOriginal(tx: Transaction): Promise<void> {
+    return this.withOriginalsLock(async () => {
+      await this.adoptPersistedOriginal(tx);
+      await this.handOffSupersededOriginals(tx);
+    });
   }
 
   /**
@@ -729,8 +764,6 @@ export class OutboxManager {
     result: MutateResult,
     version: number
   ): Promise<void> {
-    // The server answered, so the transport works again.
-    this.retryAttempt = 0;
     const txMap = new Map(transactions.map((tx) => [tx.clientTxId, tx]));
     let highestSyncId: SyncId = result.lastSyncId ?? ZERO_SYNC_ID;
     for (const txResult of result.results) {
@@ -769,8 +802,7 @@ export class OutboxManager {
           });
         }
       } else {
-        await this.adoptPersistedOriginal(tx);
-        await this.handOffSupersededOriginals(tx);
+        await this.settleRejectedOriginal(tx);
         tx.state = "failed";
         tx.lastError = txResult.error ?? "Unknown error";
         tx.retryCount += 1;
@@ -789,15 +821,22 @@ export class OutboxManager {
       this.onTransactionStateChange?.(tx);
     }
 
+    // The backoff resets only when the server answered for every
+    // transaction. An answer that leaves one out is no evidence the next try
+    // will go better: resetting here retried such a transaction every second
+    // forever instead of backing off.
+    if (unresolved.size === 0) {
+      this.retryAttempt = 0;
+      return;
+    }
+
     // A transaction the server did not report on would otherwise sit in
     // "sent" until the next reconnect. Requeue it so the next drain retries.
-    if (unresolved.size > 0) {
-      await this.handleTransportFailure(
-        [...unresolved.values()],
-        new Error("Mutation result did not include the transaction"),
-        version
-      );
-    }
+    await this.handleTransportFailure(
+      [...unresolved.values()],
+      new Error("Mutation result did not include the transaction"),
+      version
+    );
   }
 
   /**

@@ -1,6 +1,8 @@
 import {
+  isUnsupportedSyncActionError,
   parseDeltaPacket,
   parseSyncAction,
+  UNSUPPORTED_SYNC_ACTION,
 } from "../../src/protocol/delta-packet.js";
 
 describe(parseDeltaPacket, () => {
@@ -104,5 +106,47 @@ describe(parseSyncAction, () => {
         modelName: "Task",
       })
     ).toThrow("Unknown action: X");
+  });
+
+  // A newer server's action is not garbage: the error must say so, so a
+  // transport fails the stream instead of skipping the packet.
+  it("tags an unknown action code so a client can re-bootstrap on it", () => {
+    let thrown: unknown;
+    try {
+      parseDeltaPacket({
+        actions: [
+          { action: "I", id: "1", modelId: "t1", modelName: "Task" },
+          { action: "X", id: "2", modelId: "t2", modelName: "Task" },
+        ],
+        lastSyncId: "2",
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(isUnsupportedSyncActionError(thrown)).toBeTruthy();
+    expect(thrown).toMatchObject({
+      action: "X",
+      code: UNSUPPORTED_SYNC_ACTION,
+      modelId: "t2",
+      modelName: "Task",
+      syncId: "2",
+    });
+  });
+
+  it.each([
+    { action: "X", id: 2, modelId: "t1", modelName: "Task" },
+    { action: "", id: "2", modelId: "t1", modelName: "Task" },
+    { action: "X", id: "2", modelId: "", modelName: "Task" },
+    { action: "X", id: "2", modelId: "t1", modelName: "" },
+    { action: "X", id: "0", modelId: "t1", modelName: "Task" },
+  ])("does not tag a malformed action as unsupported: %j", (raw) => {
+    let thrown: unknown;
+    try {
+      parseSyncAction(raw);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(isUnsupportedSyncActionError(thrown)).toBeFalsy();
   });
 });

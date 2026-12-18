@@ -12,10 +12,13 @@ import type {
 import {
   applyDeltas,
   delay,
+  isSupportedSyncActionType,
   isSyncIdGreaterThan,
+  isUnsupportedSyncActionError,
   rebaseOriginals,
   rebaseTransactions,
   resolveConflictEffect,
+  UnsupportedSyncActionError,
 } from "@stratasync/core";
 
 import type { BatchOperation, ModelChangeAction } from "../types.js";
@@ -105,6 +108,16 @@ const RESUBSCRIBE_DELAY_MS = 5000;
 const GROUP_CHANGE_RETRY_DELAY_MS = 5000;
 
 /**
+ * Backoff for the re-bootstrap an unsupported action forces. The first one
+ * runs at once. If the stream fails the same way again before any packet
+ * applies (a server that keeps sending the action), each further one waits
+ * this long, doubled per repeat up to the max, instead of re-bootstrapping in
+ * a tight loop.
+ */
+const UNSUPPORTED_DELTA_RETRY_BASE_MS = 5000;
+const UNSUPPORTED_DELTA_RETRY_MAX_MS = 5 * 60_000;
+
+/**
  * A membership change: a group was shared with this user (its history sits
  * before the cursor, so the delta stream will never carry it) or taken away
  * (its rows would otherwise stay cached, silently frozen). Only a full
@@ -189,6 +202,14 @@ export class DeltaPipeline {
   } | null = null;
   /** Retry of a failed group-change re-bootstrap; cleared on reset. */
   private cancelGroupChangeRetry: CancelScheduled | null = null;
+  /**
+   * Re-bootstraps forced by an unsupported action since a packet last
+   * applied. Drives the backoff; see UNSUPPORTED_DELTA_RETRY_BASE_MS.
+   */
+  private unsupportedDeltaStrikes = 0;
+  /** A backed-off unsupported-action re-bootstrap; cleared on reset. */
+  private cancelUnsupportedDeltaBootstrap: CancelScheduled | null = null;
+  private unsupportedDeltaBootstrapInFlight = false;
 
   constructor(ctx: SyncContext, deps: DeltaPipelineDeps) {
     this.ctx = ctx;
@@ -203,6 +224,10 @@ export class DeltaPipeline {
   reset(): void {
     this.clearReconnectTimer();
     this.clearGroupChangeRetryTimer();
+    this.cancelUnsupportedDeltaBootstrap?.();
+    this.cancelUnsupportedDeltaBootstrap = null;
+    this.unsupportedDeltaBootstrapInFlight = false;
+    this.unsupportedDeltaStrikes = 0;
     this.groupChangeBootstrapInFlight?.resolve();
     this.groupChangeBootstrapInFlight = null;
     this.pendingCoverageLoads = [];
@@ -345,14 +370,24 @@ export class DeltaPipeline {
     }
   }
 
+  /**
+   * Recovers from a stream or catch-up error that only a re-bootstrap fixes:
+   * a cursor the server no longer serves (`BOOTSTRAP_REQUIRED`), or an action
+   * this client predates (`UNSUPPORTED_SYNC_ACTION`). Returns false for any
+   * other error, which the caller handles.
+   */
   async handleBootstrapRequired(
     error: unknown,
     subscription: AsyncIterator<DeltaPacket> | null
   ): Promise<boolean> {
-    if (
-      !isBootstrapRequiredError(error) ||
-      !this.ctx.isRunActive(this.ctx.getRunToken())
-    ) {
+    if (!this.ctx.isRunActive(this.ctx.getRunToken())) {
+      return false;
+    }
+    if (isUnsupportedSyncActionError(error)) {
+      await this.handleUnsupportedSyncAction(error, subscription);
+      return true;
+    }
+    if (!isBootstrapRequiredError(error)) {
       return false;
     }
 
@@ -365,6 +400,84 @@ export class DeltaPipeline {
       this.ctx.recordError(recoveryError);
     }
     return true;
+  }
+
+  /**
+   * A packet held an action this client predates (a newer server). None of
+   * it was applied and the cursor did not move, so nothing is lost yet; but
+   * skipping it would let the next packet carry the cursor past it for good.
+   * Close the stream, say why (a `syncError` naming the action), and
+   * re-bootstrap: a bootstrap returns rows, not actions, so the client
+   * converges without understanding the action.
+   */
+  private async handleUnsupportedSyncAction(
+    error: Error,
+    subscription: AsyncIterator<DeltaPacket> | null
+  ): Promise<void> {
+    const runToken = this.ctx.getRunToken();
+    await this.releaseDeltaSubscription(subscription);
+    if (!this.ctx.isRunActive(runToken)) {
+      return;
+    }
+    this.ctx.recordError(error);
+    this.scheduleUnsupportedDeltaBootstrap(runToken);
+  }
+
+  private scheduleUnsupportedDeltaBootstrap(runToken: number): void {
+    if (
+      this.cancelUnsupportedDeltaBootstrap ||
+      this.unsupportedDeltaBootstrapInFlight ||
+      !this.ctx.isRunActive(runToken)
+    ) {
+      return;
+    }
+    // An owed group-change re-bootstrap converges this too, and it keeps the
+    // quarantine a group change may need.
+    if (this.isGroupChangeOwed()) {
+      this.scheduleGroupChangeBootstrap(runToken);
+      return;
+    }
+    const strikes = this.unsupportedDeltaStrikes;
+    this.unsupportedDeltaStrikes += 1;
+    if (strikes === 0) {
+      this.runUnsupportedDeltaBootstrap(runToken);
+      return;
+    }
+    const wait = Math.min(
+      UNSUPPORTED_DELTA_RETRY_BASE_MS * 2 ** (strikes - 1),
+      UNSUPPORTED_DELTA_RETRY_MAX_MS
+    );
+    this.cancelUnsupportedDeltaBootstrap = this.ctx.runtime.schedule(() => {
+      this.cancelUnsupportedDeltaBootstrap = null;
+      this.runUnsupportedDeltaBootstrap(runToken);
+    }, wait);
+  }
+
+  private runUnsupportedDeltaBootstrap(runToken: number): void {
+    if (!this.ctx.isRunActive(runToken)) {
+      return;
+    }
+    this.unsupportedDeltaBootstrapInFlight = true;
+    let failed = false;
+    this.bootstrapAndResume(runToken)
+      .catch((error: unknown) => {
+        failed = true;
+        if (this.ctx.isRunActive(runToken)) {
+          this.ctx.recordError(error);
+        }
+      })
+      .finally(() => {
+        // reset() already cleared the flag for a cancelled run.
+        if (!this.ctx.isRunActive(runToken)) {
+          return;
+        }
+        this.unsupportedDeltaBootstrapInFlight = false;
+        // The stream is still closed and the cursor still below the packet:
+        // try again, backing off.
+        if (failed) {
+          this.scheduleUnsupportedDeltaBootstrap(runToken);
+        }
+      });
   }
 
   /**
@@ -415,7 +528,17 @@ export class DeltaPipeline {
       return;
     }
 
-    await this.deps.processOutboxTransactions();
+    // A failed outbox replay must not cost the delta stream, as on the
+    // reconnect path: the outbox has already requeued what failed and retries
+    // it on its own timer, while a stream left closed here missed every later
+    // server change until the connection changed again.
+    try {
+      await this.deps.processOutboxTransactions();
+    } catch (error) {
+      if (this.ctx.isRunActive(runToken)) {
+        this.ctx.recordError(error);
+      }
+    }
     // `isRunning()` is true again once the next start() ran, so only the run
     // token tells this continuation apart from the next run's own resume.
     if (!this.ctx.isRunActive(runToken)) {
@@ -703,7 +826,12 @@ export class DeltaPipeline {
           this.ctx.getGroups()
         );
       } catch (error) {
-        if (isBootstrapRequiredError(error)) {
+        // Neither goes away on a retry, and suppressing either would leave
+        // the stream to meet it again: both need a re-bootstrap.
+        if (
+          isBootstrapRequiredError(error) ||
+          isUnsupportedSyncActionError(error)
+        ) {
           throw error;
         }
         const isLastAttempt = attempt >= maxAttempts - 1;
@@ -795,6 +923,22 @@ export class DeltaPipeline {
       ...packet,
       actions: nextActions,
     };
+
+    // An action this client predates (a newer server, through a transport
+    // that does not decode actions itself). Applying the rest and advancing
+    // would carry the cursor past it and lose it for good, so apply none of
+    // the packet; the stream's error path re-bootstraps.
+    const unsupported = nextActions.find(
+      (action) => !isSupportedSyncActionType(action.action)
+    );
+    if (unsupported) {
+      throw new UnsupportedSyncActionError({
+        action: unsupported.action,
+        modelId: unsupported.modelId,
+        modelName: unsupported.modelName,
+        syncId: unsupported.id,
+      });
+    }
 
     // Checked before anything is applied: a re-bootstrap replaces local state
     // wholesale, so persisting this packet first would be wasted work against
@@ -938,6 +1082,9 @@ export class DeltaPipeline {
     });
 
     const syncCursorAdvanced = await this.updateSyncMetadata(nextSyncId);
+    // A packet went through, so the stream works again: the next unsupported
+    // action re-bootstraps at once rather than after a backoff.
+    this.unsupportedDeltaStrikes = 0;
 
     this.emitModelChangeEvents(filteredPacket.actions, ownClientTxIds);
     await this.emitOutboxCount();
@@ -1235,9 +1382,27 @@ export class DeltaPipeline {
         tx,
       ]);
     } else if (effect.kind === "patch-original") {
-      tx.original = effect.original;
-      await this.ctx.storage.updateOutboxTransaction(tx.clientTxId, {
-        original: effect.original,
+      await this.withOriginalsLock(async () => {
+        // `tx` was read before this packet; a rejection hand-off may have
+        // moved a field into its original since. Fold into the stored one.
+        const persisted = await this.readPersistedOriginals([tx]);
+        if (!persisted.has(tx.clientTxId)) {
+          return;
+        }
+        const fresh = resolveConflictEffect({
+          ...conflict,
+          localTransaction: {
+            ...tx,
+            original: persisted.get(tx.clientTxId),
+          },
+        });
+        if (fresh.kind !== "patch-original") {
+          return;
+        }
+        tx.original = fresh.original;
+        await this.ctx.storage.updateOutboxTransaction(tx.clientTxId, {
+          original: fresh.original,
+        });
       });
     }
 
@@ -1263,25 +1428,59 @@ export class DeltaPipeline {
     return this.ctx.storage.removeFromOutbox(clientTxId);
   }
 
+  /** See `OutboxManager.withOriginalsLock`; no manager, no hand-off to race. */
+  private withOriginalsLock<T>(operation: () => Promise<T>): Promise<T> {
+    const outboxManager = this.ctx.getOutboxManager();
+    return outboxManager
+      ? outboxManager.withOriginalsLock(operation)
+      : operation();
+  }
+
+  /** The stored `original` of each of `txs` still in the outbox. */
+  private async readPersistedOriginals(
+    txs: Transaction[]
+  ): Promise<Map<string, Transaction["original"]>> {
+    const wanted = new Set(txs.map((tx) => tx.clientTxId));
+    const originals = new Map<string, Transaction["original"]>();
+    for (const tx of await this.ctx.storage.getOutbox()) {
+      if (wanted.has(tx.clientTxId)) {
+        originals.set(tx.clientTxId, tx.original);
+      }
+    }
+    return originals;
+  }
+
   private async updatePendingOriginals(
     pending: Transaction[],
     actions: SyncAction[]
   ): Promise<void> {
-    const patches = rebaseOriginals(pending, actions);
-    if (patches.length === 0) {
+    // Whether a transaction gets a patch depends on its payload, not its
+    // original, so the snapshot read before this packet answers that.
+    if (rebaseOriginals(pending, actions).length === 0) {
       return;
     }
 
-    const txByClientTxId = new Map(pending.map((tx) => [tx.clientTxId, tx]));
-    for (const patch of patches) {
-      const tx = txByClientTxId.get(patch.clientTxId);
-      if (tx) {
-        tx.original = patch.original;
+    await this.withOriginalsLock(async () => {
+      // `pending` was read before this packet. A rejection hand-off may have
+      // moved a field into one of these originals since, and writing back a
+      // patch of the old snapshot would put the replaced value back. Rebase
+      // what is stored now, under the same lock the hand-off takes.
+      const persisted = await this.readPersistedOriginals(pending);
+      const current = pending
+        .filter((tx) => persisted.has(tx.clientTxId))
+        .map((tx) => ({ ...tx, original: persisted.get(tx.clientTxId) }));
+
+      const txByClientTxId = new Map(pending.map((tx) => [tx.clientTxId, tx]));
+      for (const patch of rebaseOriginals(current, actions)) {
+        const tx = txByClientTxId.get(patch.clientTxId);
+        if (tx) {
+          tx.original = patch.original;
+        }
+        await this.ctx.storage.updateOutboxTransaction(patch.clientTxId, {
+          original: patch.original,
+        });
       }
-      await this.ctx.storage.updateOutboxTransaction(patch.clientTxId, {
-        original: patch.original,
-      });
-    }
+    });
   }
 
   /**

@@ -4,5 +4,12 @@ export {
   normalizeBootstrapMetadata,
   parseBootstrapLine,
 } from "./bootstrap-line.js";
-export { parseDeltaPacket, parseSyncAction } from "./delta-packet.js";
+export {
+  isSupportedSyncActionType,
+  isUnsupportedSyncActionError,
+  parseDeltaPacket,
+  parseSyncAction,
+  UNSUPPORTED_SYNC_ACTION,
+  UnsupportedSyncActionError,
+} from "./delta-packet.js";
 export { readNdjsonLines } from "./ndjson.js";
