@@ -86,7 +86,7 @@
     "@stratasync/conformance": "*",
     "@types/node": "^25.5.0",
     "fast-check": "^5.0.1",
-    "fastify": "^5.12.5",
+    "fastify": "^5.12.6",
     "postgres": "^3.4.9",
     "redis": "^5.11.0",
     "ws": "^8.21.3"
