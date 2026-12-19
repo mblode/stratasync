@@ -103,13 +103,14 @@ class SyncEngine(
     /** Ends the run and, as the TypeScript client's reset does, forgets the unsupported-action backoff. */
     @Synchronized fun stop() {
         halt()
-        unsupportedStrikes = 0; lastUnsupportedAt = null
+        forgetUnsupportedBackoff()
     }
 
     /**
      * Ends the run's callbacks and timers. Unlike [stop] it keeps the unsupported-action backoff:
-     * a group change or an error must not hand a server that keeps sending unknown actions a fresh
-     * immediate re-bootstrap. Only [stop] or ten quiet minutes reset it.
+     * a group change restarts the run in place and must not hand a server that keeps sending
+     * unknown actions a fresh immediate re-bootstrap. Only [stop], [fail] (which ends the run for
+     * good, so the app's next [start] is a fresh run) or ten quiet minutes reset it.
      */
     private fun halt() {
         active = false; generation++; subscription?.cancel(); subscription = null
@@ -392,7 +393,14 @@ class SyncEngine(
         privacyHidden = true
         persist(checkpoint.copy(meta = patch(checkpoint.meta, "privacyPending" to JsonPrimitive(true))))
     }
-    private fun fail(error: Throwable) { halt(); lastError = error; state = "error" }
+    /**
+     * Ends the run with an error. The app must call [start] again, and that is a fresh run, as
+     * after [stop]: the TypeScript client only begins a new run after its reset(), which also
+     * clears the backoff. Keeping the strikes here made the first unknown action after such a
+     * restart wait on a backoff the app never saw.
+     */
+    private fun fail(error: Throwable) { halt(); forgetUnsupportedBackoff(); lastError = error; state = "error" }
+    private fun forgetUnsupportedBackoff() { unsupportedStrikes = 0; lastUnsupportedAt = null }
     private fun persist(next: Checkpoint) { storage.commit(next); checkpoint = next }
     private fun apply(rows: List<JsonObject>, model: String, id: String, code: String, data: JsonObject): List<JsonObject> {
         val index = rows.indexOfFirst { it.string("model") == model && it.string("id") == id }

@@ -120,6 +120,12 @@ final class SyncOrchestrator {
     /// The highest unsupported action seen while one was owed. If the snapshot
     /// that lands still sits below it, that one needs a re-bootstrap of its own.
     private var unsupportedActionSeenWhileOwed: SyncId?
+    /// The highest unsupported action behind the re-bootstrap scheduled but not
+    /// yet started: the one that triggered it, and any seen during its backoff
+    /// wait. It seeds `unsupportedActionSeenWhileOwed` when the re-bootstrap
+    /// starts, so a snapshot that began before the trigger and lands below it
+    /// re-checks rather than leaving the cursor below the action.
+    private var unsupportedActionPendingSyncId: SyncId?
 
     var onCursorChange: ((SyncId) -> Void)?
     var onStateChange: ((SyncClientState) -> Void)?
@@ -881,6 +887,9 @@ final class SyncOrchestrator {
             }
             return
         }
+        if let syncId {
+            unsupportedActionPendingSyncId = unsupportedActionPendingSyncId.map { maxSyncId($0, syncId) } ?? syncId
+        }
         guard unsupportedActionBootstrapTask == nil else { return }
         let now = runtime.now()
         if let last = lastUnsupportedActionAt, now - last >= unsupportedActionQuietResetMs {
@@ -901,8 +910,11 @@ final class SyncOrchestrator {
             self.unsupportedActionBootstrapTask = nil
             // Owed from here until a snapshot commits or the attempt fails,
             // even when the restart is queued behind one already running.
+            // The trigger counts as seen: if the snapshot that lands still sits
+            // below it, converging re-checks instead of settling there.
             self.unsupportedActionBootstrapOwed = true
-            self.unsupportedActionSeenWhileOwed = nil
+            self.unsupportedActionSeenWhileOwed = self.unsupportedActionPendingSyncId
+            self.unsupportedActionPendingSyncId = nil
             await self.restartSubscription(forceBootstrap: true, reason: .forced)
         }
     }
@@ -926,8 +938,10 @@ final class SyncOrchestrator {
     private func unsupportedActionBootstrapFailed() {
         guard unsupportedActionBootstrapOwed else { return }
         unsupportedActionBootstrapOwed = false
+        // Still above the cursor: the retry carries it, so its snapshot re-checks too.
+        let seen = unsupportedActionSeenWhileOwed
         unsupportedActionSeenWhileOwed = nil
-        scheduleUnsupportedActionBootstrap()
+        scheduleUnsupportedActionBootstrap(seen: seen)
     }
 
     private func clearUnsupportedActionBackoff() {
@@ -935,6 +949,7 @@ final class SyncOrchestrator {
         unsupportedActionBootstrapTask = nil
         unsupportedActionBootstrapOwed = false
         unsupportedActionSeenWhileOwed = nil
+        unsupportedActionPendingSyncId = nil
         unsupportedActionStrikes = 0
         lastUnsupportedActionAt = nil
     }

@@ -130,6 +130,19 @@ class RecoveryTest {
         engine.stop()
     }
 
+    // Regression: with no lastSyncId the lenient decoder counted a set-aside unknown action's id
+    // in the derived watermark, unlike Wire.packet, TypeScript and Swift.
+    @Test fun lenientDecodingDerivesTheWatermarkFromDecodedActionsOnly() {
+        val withUnsupported = Wire.lenientPacket(obj("""{"actions":[{"syncId":"1","action":"U","modelName":"Task","modelId":"t1"},{"syncId":"2","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals("1", withUnsupported.packet!!.string("lastSyncId"))
+        assertEquals(listOf("2"), withUnsupported.unsupported.map { it.syncId })
+        val groupChange = obj("""{"actions":[{"syncId":"1","action":"S","modelName":"SyncGroup","modelId":"sync-groups","data":{"subscribedSyncGroups":["w2"]}},{"syncId":"2","action":"X","modelName":"Task","modelId":"t2"}]}""")
+        assertEquals("1", Wire.lenientPacket(groupChange).packet!!.string("lastSyncId"))
+        assertEquals(Wire.packet(groupChange), Wire.lenientPacket(groupChange).packet)
+        // A watermark the server sends is still taken verbatim.
+        assertEquals("2", Wire.lenientPacket(patch(groupChange, "lastSyncId" to JsonPrimitive("2"))).packet!!.string("lastSyncId"))
+    }
+
     @Test fun unsupportedActionAtOrBelowTheCursorIsStale() {
         val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
         val engine = SyncEngine(models, MemorySyncStorage(), transport, runtime(), "c1")
@@ -175,6 +188,29 @@ class RecoveryTest {
         // Still the second strike: it waits 5 s rather than running at once.
         assertEquals(3, transport.counts["bootstrapCount"])
         time.advance(5000); assertEquals(4, transport.counts["bootstrapCount"]); assertEquals("103", engine.cursor)
+        engine.stop()
+    }
+
+    // Regression: fail() kept the unsupported-action backoff, so an app that called start() again
+    // after an error (without stop()) found its first unknown action waiting 5 s. The TypeScript
+    // client only begins a new run after reset(), which clears the backoff; match it.
+    @Test fun aRestartAfterAnErrorForgetsTheUnsupportedActionBackoff() {
+        val time = runtime(); val transport = ScriptedTransport(); bootstrap(transport, listOf(initialRow))
+        val engine = SyncEngine(models, MemorySyncStorage(), transport, time, "c1")
+        engine.start(listOf("w1")); transport.socket(true)
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "101"))
+        transport.deliver(obj("""{"lastSyncId":"101","actions":[{"syncId":"101","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        assertEquals(2, transport.counts["bootstrapCount"]); assertEquals("101", engine.cursor)
+        // A malformed action (no model) ends the run with an error.
+        transport.deliver(obj("""{"lastSyncId":"102","actions":[{"syncId":"102","action":"U","modelId":"t1"}]}"""))
+        assertEquals("error", engine.state)
+        engine.start(listOf("w1")); transport.socket(true)
+        assertEquals("syncing", engine.state); assertEquals(2, transport.counts["bootstrapCount"])
+        transport.bootstraps.add(Bootstrap(listOf(initialRow), "103"))
+        transport.deliver(obj("""{"lastSyncId":"103","actions":[{"syncId":"103","action":"X","modelName":"Task","modelId":"t1"}]}"""))
+        // A first strike again: it re-bootstraps at once rather than after 5 s.
+        assertEquals(3, transport.counts["bootstrapCount"]); assertEquals("103", engine.cursor)
+        assertEquals("syncing", engine.state)
         engine.stop()
     }
 
