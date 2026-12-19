@@ -1098,13 +1098,20 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
                 // action this build predates, which schedules a re-bootstrap.
                 // Then catch-up itself fails, so start() fails with that
                 // re-bootstrap still waiting to run.
-                firstStream?.finish(throwing: SyncTransportError.unsupportedSyncAction(
-                    action: "X",
-                    syncId: "3",
-                    modelName: TestRecord.modelName,
-                    modelId: "task-1"
-                ))
-                while !sawUnsupported { await Task.yield() }
+                // The delta task subscribes from inside its own task, so the
+                // stream may not exist yet: keep finishing it (a no-op once
+                // finished) until the orchestrator has reported the action.
+                // Yielding only on the main actor keeps the scheduled task
+                // queued behind this handler, so start() fails before it runs.
+                for _ in 0 ..< 10_000 where !sawUnsupported {
+                    firstStream?.finish(throwing: SyncTransportError.unsupportedSyncAction(
+                        action: "X",
+                        syncId: "3",
+                        modelName: TestRecord.modelName,
+                        modelId: "task-1"
+                    ))
+                    await Task.yield()
+                }
                 throw TestSupportError.storageFailure
             }
             if fetches == 2 {
