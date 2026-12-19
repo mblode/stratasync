@@ -966,6 +966,105 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         await orchestrator.stop()
     }
 
+    /// Regression: only an unsupported action seen while a re-bootstrap was
+    /// already owed was recorded, not the one that triggered it. A snapshot
+    /// taken before the trigger was logged landed below it and counted as
+    /// converged, leaving the cursor below the action with the stream quiet.
+    /// The trigger now counts as seen, so that snapshot re-checks.
+    @Test func snapshotLandingBelowTheTriggeringUnsupportedActionRebootstrapsAgain() async throws {
+        let storage = MockStorageAdapter()
+        try await storage.setMeta(seededMeta(cursor: "1"))
+        try await storage.put(
+            modelName: TestRecord.modelName,
+            id: "task-1",
+            data: ["id": "task-1", "title": "before", "category": "inbox"]
+        )
+        let transport = MockSyncTransport()
+        var fetches = 0
+        transport.fetchDeltasHandler = { after, _ in
+            fetches += 1
+            guard fetches == 1 else {
+                return DeltaPacket(lastSyncId: after, actions: [], hasMore: false)
+            }
+            return try transport.parseDeltaPacket([
+                "lastSyncId": "3",
+                "actions": [
+                    [
+                        "syncId": "3",
+                        "modelName": TestRecord.modelName,
+                        "modelId": "task-1",
+                        "action": "X",
+                        "data": ["category": "newer"],
+                    ],
+                ],
+            ])!
+        }
+        func snapshot(lastSyncId: SyncId, category: String) -> [BootstrapEvent] {
+            [
+                .model(
+                    modelName: TestRecord.modelName,
+                    data: ["id": "task-1", "title": "before", "category": category]
+                ),
+                .metadata(BootstrapMetadata(lastSyncId: lastSyncId, subscribedSyncGroups: ["ws-1"])),
+                .end(rowCount: 1),
+            ]
+        }
+        transport.bootstrapStreamProvider = {
+            // The first snapshot was taken before the unknown action at 3 was
+            // logged; the second includes it.
+            let events = transport.bootstrapCount == 1
+                ? snapshot(lastSyncId: "2", category: "inbox")
+                : snapshot(lastSyncId: "3", category: "newer")
+            return AsyncThrowingStream { continuation in
+                for event in events { continuation.yield(event) }
+                continuation.finish()
+            }
+        }
+        // Sleeps return at once but are recorded, so the backoff is visible
+        // without waiting it out.
+        var sleeps: [TimeInterval] = []
+        let runtime = SyncRuntime(
+            now: { Date().timeIntervalSince1970 * 1000.0 },
+            transactionId: { UUID().uuidString },
+            sleep: { seconds in
+                sleeps.append(seconds)
+                await Task.yield()
+            }
+        )
+        let modelStore = SyncModelStore()
+        modelStore.register(TestRecord.self)
+        let outbox = OutboxManager(
+            storage: storage,
+            transport: transport,
+            clientId: "client-a",
+            batchDelay: 0.01,
+            baseRetryDelay: 0.05
+        )
+        let orchestrator = SyncOrchestrator(
+            storage: storage,
+            transport: transport,
+            modelStore: modelStore,
+            outboxManager: outbox,
+            runtime: runtime
+        )
+        orchestrator.resubscribeDelay = 0.05
+        orchestrator.groupChangeRetryDelay = 0.02
+
+        try await orchestrator.start(groups: ["ws-1"])
+
+        // The default subscription never yields, so only the re-check can
+        // bring the cursor past the action.
+        #expect(await waitUntil { transport.bootstrapCount == 2 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
+        // The re-check is a second strike: it waited the first backoff step.
+        #expect(sleeps.contains(5))
+        #expect(await waitUntil {
+            modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer"
+        })
+        #expect(await waitUntil { orchestrator.state == .syncing })
+        await orchestrator.stop()
+    }
+
     /// The parser now trusts the wire, so the orchestrator is the layer that
     /// refuses to *apply* a self-contradictory packet: an action beyond the
     /// watermark would be stored under a cursor that skips straight past it.

@@ -30,7 +30,7 @@
     "vectors/compute-schema-hash.json": "48ba311254c49829664b77ea638a6f146bdb9506a30f0c7125b40ea3b589f8d3",
     "vectors/map-graphql-action.json": "5c517e8e9fd7004539596d43e4c27bff2f5196b58cf3c17213f9a71d6a8262c7",
     "vectors/parse-bootstrap-line.json": "69d16576f5ffd2d3dd9c253e1c9169058fbb1b032a520aba16e434d9f5ec84a9",
-    "vectors/parse-delta-packet.json": "980ad0aaa784894a80023c5f2a9b145599aa3db3a10f03c504d67c924233c3f4",
+    "vectors/parse-delta-packet.json": "f3636fd2ceb4904db30ed8ccd5af03bc9745c79d0dcd0a3585cfec7a72dede16",
     "vectors/parse-sync-action-output.json": "bdd6ae249c8b4a0031e03ef253e2df053e705c83d0ec242cfd67ea50d9e3d989",
     "vectors/parse-sync-action.json": "0e6de607579cffa854f4b5cb77bb9f9d62bb954bf40c713369baa95872cd7177",
     "vectors/parse-sync-id.json": "3ba179104bf1c36ff106d7d5b21c373168c498a5d83da63faa34d6d42a4ad2da",

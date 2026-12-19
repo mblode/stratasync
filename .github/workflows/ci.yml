@@ -105,3 +105,47 @@ jobs:
         env:
           STRATASYNC_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/strata_test
         run: pnpm --filter @stratasync/server run test:postgres
+
+  # The Lean models in verification/lean prove the invariants the sync code
+  # relies on. `lake build` only warns on `sorry`, so the check script also
+  # fails on any sorry/admit in the sources or in the build log.
+  lean:
+    name: Lean proofs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('verification/lean/lean-toolchain') }}
+
+      # The toolchain comes from verification/lean/lean-toolchain: elan reads
+      # it when lake runs in that directory.
+      - name: Install elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+            sh elan-init.sh -y --default-toolchain none
+            rm elan-init.sh
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned toolchain
+        working-directory: verification/lean
+        run: |
+          elan toolchain install "$(cat lean-toolchain)"
+          lean --version
+
+      - name: Cache .lake
+        uses: actions/cache@v4
+        with:
+          path: verification/lean/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('verification/lean/lean-toolchain', 'verification/lean/lake-manifest.json', 'verification/lean/lakefile.toml') }}-${{ hashFiles('verification/lean/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('verification/lean/lean-toolchain', 'verification/lean/lake-manifest.json', 'verification/lean/lakefile.toml') }}-
+
+      - name: Build and check for sorry
+        run: bash scripts/check-lean-proofs.sh

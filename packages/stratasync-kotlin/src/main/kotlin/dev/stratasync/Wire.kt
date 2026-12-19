@@ -76,7 +76,9 @@ object Wire {
         val decoded = if (lenient) decode(rawActions) else Decoded(actions(rawActions), emptyList(), null)
         val actions = decoded.actions
         val unsupported = decoded.unsupported
-        val maximum = (actions.map { it.string("id") } + unsupported.map { it.syncId }).maxWithOrNull(::compareIds) ?: "0"
+        // Derived from the decoded actions only, as the strict decoder, TypeScript and Swift do: an
+        // action this build set aside (a newer server's) must not count toward the watermark.
+        val maximum = actions.map { it.string("id") }.maxWithOrNull(::compareIds) ?: "0"
         val lastSyncId = try { obj?.get("lastSyncId")?.let(::syncId) ?: maximum } catch (error: Exception) {
             if (lenient) return LenientPacket(null, unsupported, error) else throw error
         }

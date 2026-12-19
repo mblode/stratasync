@@ -414,6 +414,35 @@
       }
     },
     {
+      "name": "a dropped unsupported action does not count toward a derived watermark",
+      "input": [
+        {
+          "actions": [
+            {
+              "action": "S",
+              "data": { "subscribedSyncGroups": ["w2"] },
+              "id": "1",
+              "modelId": "sync-groups",
+              "modelName": "SyncGroup"
+            },
+            { "action": "X", "id": "2", "modelId": "t2", "modelName": "Task" }
+          ]
+        }
+      ],
+      "expected": {
+        "actions": [
+          {
+            "action": "S",
+            "data": { "subscribedSyncGroups": ["w2"] },
+            "id": "1",
+            "modelId": "sync-groups",
+            "modelName": "SyncGroup"
+          }
+        ],
+        "lastSyncId": "1"
+      }
+    },
+    {
       "name": "beside a malformed action an unsupported one stays fatal, group change or not",
       "input": [
         {
