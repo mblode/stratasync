@@ -91,6 +91,6 @@ pnpm run test:swift        # when Swift, Package.swift, or the corpus changed
 pnpm run test:kotlin       # when Kotlin or the corpus changed; needs JDK 21
 ```
 
-Behaviour is pinned by the conformance corpus and, for algorithm changes, the Lean models (`bash scripts/check-lean-proofs.sh`: `lake build` in `verification/lean` plus a check that no proof uses `sorry`; needs elan; CI's `Lean proofs` job runs it).
+Behaviour is pinned by the conformance corpus and, for algorithm changes, the Lean models (`bash scripts/check-lean-proofs.sh`: `lake build` in `verification/lean`, a check of the build log for `sorry`, and `CheckAxioms.lean`, which fails if any declaration rests on an axiom beyond `propext`, `Classical.choice` and `Quot.sound`; needs elan; CI's `Lean proofs` job runs it).
 
 There is no `pnpm run doctor`, `pnpm run verify`, or feature map. Gap: no single command runs the chain above, and nothing checks the toolchain (Node 22+, Swift, JDK 21, a Postgres URL) before work starts, so a missing JDK surfaces only when lefthook or CI runs the Kotlin suite.

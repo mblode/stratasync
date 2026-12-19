@@ -32,6 +32,8 @@ This is **not yet an Android-ready replacement for the entire Swift/TypeScript S
 
 Transport methods must return promptly, run network I/O outside the caller thread and complete exactly once. Callbacks are serialized by the engine; responses after stop/restart are discarded. Transport transaction objects use the SDK's semantic fields (`model`, `modelId`, spelled-out `action`, `payload`, `clientTxId`); an HTTP adapter must map these to the server request shape and handle auth without embedding credentials in checkpoints. Network failures retry; authentication failures stop and require host recovery.
 
+After any error that puts the engine in `state == "error"`, the engine does not restart itself, and it clears its unsupported-action re-bootstrap backoff on the way down. The host owns restart and its backoff: wait between `start` attempts after an error (growing the wait on repeated failures) rather than restarting at once, or a server that keeps sending an action this build predates triggers a fresh re-bootstrap on every restart.
+
 `SystemSyncRuntime` owns a scheduler; close it when discarding its engine. Tests use an injected clock and seeded IDs. The optional `canReplayAbsentInsert` host policy may reauthorize new inserts against fresh `Bootstrap.authorizedGroups`; the default withholds every absent target. Hosts must prove all relevant parent scopes before opting in.
 
 `refresh()` supports foreground REST polling through the same serialized catch-up path. The host observes `rows()`, `snapshot()`, `state` and `lastError`; a lifecycle-aware Flow adapter is still required for Compose.

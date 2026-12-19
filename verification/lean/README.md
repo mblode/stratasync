@@ -15,8 +15,12 @@ lake build
 
 No module uses `sorry`, `axiom`, or `native_decide`. CI enforces it: the
 `Lean proofs` job runs `scripts/check-lean-proofs.sh`, which builds the
-models and fails if a source mentions any of them or the build reports a
-declaration that uses `sorry`.
+models, fails if the build reports a declaration that uses `sorry`, and then
+runs `lake env lean CheckAxioms.lean`. That file collects the axioms behind
+every declaration in the `StrataSync` modules (what `#print axioms` shows)
+and fails on anything other than `propext`, `Classical.choice` and
+`Quot.sound`, so `sorryAx`, a declared `axiom` and the auxiliary axiom
+`native_decide` adds are all caught.
 
 | Module          | Code it models                                                                                                                                              | Main results                                                                                                                                                                                                                                                                                                                                                                             |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -47,6 +47,42 @@ class ConformanceTest {
             }
         }
     }
+    /**
+     * The live stream decodes with `Wire.lenientPacket`, not `Wire.packet`, so the same vectors run
+     * through it too. Where the strict decoder returns a packet, the lenient one must return the
+     * same packet (actions and derived watermark) with no malformed action; the only unsupported
+     * actions it may set aside are ones a group change in the packet overrides. Where the strict
+     * decoder throws, the lenient one is meant to differ: it tolerates the failure and reports it
+     * instead of throwing, and may still hand back the actions that did decode. Those cases skip
+     * the packet comparison and check only that the failure is reported as the same kind.
+     */
+    @TestFactory fun lenientDeltaPackets(): List<DynamicTest> {
+        val vector = Json.parseToJsonElement(corpus.resolve("vectors/parse-delta-packet.json").readText()).jsonObject
+        return vector.array("cases").map { raw ->
+            val case = raw.jsonObject
+            DynamicTest.dynamicTest("parse-delta-packet (lenient): ${case.string("name")}") {
+                val decoded = Wire.lenientPacket(case.array("input")[0])
+                if (case["throws"] == JsonPrimitive(true)) {
+                    // Deliberate difference: no packet comparison, only the reported failure.
+                    when (val kind = case.optionalString("error")) {
+                        "unsupportedAction" -> assertTrue(decoded.unsupported.isNotEmpty(), "expected an unsupported action to be reported")
+                        "malformed" -> {
+                            assertNotNull(decoded.malformed, "expected a malformed packet to be reported")
+                            assertTrue(decoded.unsupported.isEmpty())
+                        }
+                        else -> fail("parse-delta-packet case without an error kind: $kind")
+                    }
+                } else {
+                    assertNull(decoded.malformed)
+                    assertEquals(case["expected"], decoded.packet ?: JsonNull)
+                    if (decoded.unsupported.isNotEmpty()) {
+                        val groupChange = decoded.packet?.array("actions")?.any { it.jsonObject.string("action") in setOf("G", "S") } == true
+                        assertTrue(groupChange, "only a group change may set an unsupported action aside")
+                    }
+                }
+            }
+        }
+    }
     @TestFactory fun scenarios(): List<DynamicTest> = corpus.resolve("scenarios").listDirectoryEntries("*.json").sorted().map { file ->
         DynamicTest.dynamicTest(file.nameWithoutExtension) {
             val result = runScenario(Json.parseToJsonElement(file.readText()).jsonObject)
