@@ -656,7 +656,7 @@ importers:
         specifier: '*'
         version: link:../core
       '@stratasync/y-doc':
-        specifier: ^2.6.0
+        specifier: ^2.6.1
         version: link:../y-doc
     devDependencies:
       fast-check:
