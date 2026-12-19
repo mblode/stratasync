@@ -108,7 +108,8 @@ jobs:
 
   # The Lean models in verification/lean prove the invariants the sync code
   # relies on. `lake build` only warns on `sorry`, so the check script also
-  # fails on any sorry/admit in the sources or in the build log.
+  # fails on a sorry in the build log or any non-standard axiom behind a
+  # declaration (CheckAxioms.lean).
   lean:
     name: Lean proofs
     runs-on: ubuntu-latest
@@ -120,16 +121,24 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.elan
-          key: elan-${{ runner.os }}-${{ hashFiles('verification/lean/lean-toolchain') }}
+          key: elan-v4.5.0-${{ runner.os }}-${{ hashFiles('verification/lean/lean-toolchain') }}
 
       # The toolchain comes from verification/lean/lean-toolchain: elan reads
       # it when lake runs in that directory.
       - name: Install elan
+        env:
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
-            sh elan-init.sh -y --default-toolchain none
-            rm elan-init.sh
+            # Pinned to a tagged elan release and checked against its hash.
+            # elan-init.sh would fetch the latest elan binary, so the
+            # release archive is downloaded directly instead.
+            curl -sSfL "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" -o elan.tar.gz
+            echo "${ELAN_SHA256}  elan.tar.gz" | sha256sum -c -
+            tar -xzf elan.tar.gz
+            ./elan-init -y --default-toolchain none
+            rm -f elan.tar.gz elan-init
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 

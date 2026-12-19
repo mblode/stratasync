@@ -111,6 +111,9 @@ final class SyncOrchestrator {
     /// was last requested.
     private var lastUnsupportedActionAt: TimeInterval?
     private var unsupportedActionBootstrapTask: Task<Void, Never>?
+    /// Bumped each time a re-bootstrap task is scheduled, so a task that
+    /// exits early releases the handle only if it is still the current one.
+    private var unsupportedActionBootstrapGeneration = 0
     /// An unsupported-action re-bootstrap has started and no snapshot has
     /// landed since. Another unsupported action seen meanwhile (the same one on
     /// the live stream and on catch-up, say) is not a new strike: the snapshot
@@ -211,9 +214,25 @@ final class SyncOrchestrator {
             try await runSyncCycle(forceBootstrap: groupChangeReconcileOwed, reason: .groupChange)
         } catch {
             running = false
+            // A re-bootstrap scheduled during this failed start can no longer
+            // run (its task exits on `running`). Hand it back to the next
+            // start() rather than leave a handle that blocks every later one.
+            releaseUnsupportedActionBootstrapForRestart()
             setState(.error)
             onEvent?(.syncError(error))
             throw error
+        }
+        // A re-bootstrap a failed start handed back is still owed while the
+        // cursor sits below the action, even if catch-up did not meet it
+        // again. One this start's own bootstrap covered is done.
+        if let pending = unsupportedActionPendingSyncId,
+           unsupportedActionBootstrapTask == nil,
+           !unsupportedActionBootstrapOwed {
+            if isSyncIdGreaterThan(pending, lastSyncId) {
+                scheduleUnsupportedActionBootstrap()
+            } else {
+                unsupportedActionPendingSyncId = nil
+            }
         }
     }
 
@@ -901,13 +920,33 @@ final class SyncOrchestrator {
         let wait = strikes == 0
             ? 0
             : min(unsupportedActionRetryBase * pow(2.0, Double(min(strikes - 1, 16))), unsupportedActionRetryMax)
+        unsupportedActionBootstrapGeneration += 1
+        let generation = unsupportedActionBootstrapGeneration
         unsupportedActionBootstrapTask = Task { [weak self] in
             guard let self else { return }
             if wait > 0 {
-                do { try await self.runtime.sleep(wait) } catch { return }
+                do { try await self.runtime.sleep(wait) } catch {
+                    self.releaseUnsupportedActionBootstrapTask(generation: generation)
+                    return
+                }
             }
-            guard self.running, !Task.isCancelled else { return }
+            guard self.running, !Task.isCancelled else {
+                // Whoever stopped the client or cancelled this task owns the
+                // rest of the state; just stop the stale handle from blocking
+                // the next schedule. The pending sync id and strikes stay.
+                self.releaseUnsupportedActionBootstrapTask(generation: generation)
+                return
+            }
             self.unsupportedActionBootstrapTask = nil
+            // A bootstrap that ran during the wait (a cursor-too-old or group
+            // change one, say) already carries every action up to its cursor.
+            // If that covers the one behind this re-bootstrap, another would
+            // fetch the same snapshot again.
+            if let pending = self.unsupportedActionPendingSyncId,
+               !isSyncIdGreaterThan(pending, self.lastSyncId) {
+                self.unsupportedActionPendingSyncId = nil
+                return
+            }
             // Owed from here until a snapshot commits or the attempt fails,
             // even when the restart is queued behind one already running.
             // The trigger counts as seen: if the snapshot that lands still sits
@@ -942,6 +981,26 @@ final class SyncOrchestrator {
         let seen = unsupportedActionSeenWhileOwed
         unsupportedActionSeenWhileOwed = nil
         scheduleUnsupportedActionBootstrap(seen: seen)
+    }
+
+    private func releaseUnsupportedActionBootstrapTask(generation: Int) {
+        guard unsupportedActionBootstrapGeneration == generation else { return }
+        unsupportedActionBootstrapTask = nil
+    }
+
+    /// start() failed. Cancel a re-bootstrap it scheduled and fold one it had
+    /// begun back into the pending sync id, so the next start() schedules it
+    /// afresh. The strikes stay: a client failing in a loop keeps backing off.
+    private func releaseUnsupportedActionBootstrapForRestart() {
+        unsupportedActionBootstrapTask?.cancel()
+        unsupportedActionBootstrapTask = nil
+        if unsupportedActionBootstrapOwed {
+            unsupportedActionBootstrapOwed = false
+            if let seen = unsupportedActionSeenWhileOwed {
+                unsupportedActionPendingSyncId = unsupportedActionPendingSyncId.map { maxSyncId($0, seen) } ?? seen
+            }
+            unsupportedActionSeenWhileOwed = nil
+        }
     }
 
     private func clearUnsupportedActionBackoff() {

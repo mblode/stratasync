@@ -1065,6 +1065,254 @@ private func seededMeta(cursor: SyncId, clientId: String = "client-a") -> Storag
         await orchestrator.stop()
     }
 
+    /// Regression: start() failing after it had scheduled an unsupported-action
+    /// re-bootstrap set `running = false`, so the scheduled task exited on its
+    /// `running` guard but left its handle set. Every later schedule returned
+    /// early on that handle, so the next start() met the action again and
+    /// never re-bootstrapped, leaving the cursor below it until stop(). A
+    /// failed start now hands the re-bootstrap back to the next one, and keeps
+    /// the backoff strikes.
+    @Test func failedStartDoesNotStrandAScheduledUnsupportedActionRebootstrap() async throws {
+        let storage = MockStorageAdapter()
+        try await storage.setMeta(seededMeta(cursor: "1"))
+        try await storage.put(
+            modelName: TestRecord.modelName,
+            id: "task-1",
+            data: ["id": "task-1", "title": "before", "category": "inbox"]
+        )
+        let transport = MockSyncTransport()
+        // The first start's subscription is held open so the test decides
+        // when it fails; later subscriptions never yield.
+        var firstStream: AsyncThrowingStream<DeltaPacket, Error>.Continuation?
+        transport.subscribeStreamProvider = { count in
+            AsyncThrowingStream { continuation in
+                if count == 1 { firstStream = continuation }
+            }
+        }
+        var sawUnsupported = false
+        var fetches = 0
+        transport.fetchDeltasHandler = { after, _ in
+            fetches += 1
+            if fetches == 1 {
+                // While the first start catches up, the live stream reports an
+                // action this build predates, which schedules a re-bootstrap.
+                // Then catch-up itself fails, so start() fails with that
+                // re-bootstrap still waiting to run.
+                // The delta task subscribes from inside its own task, so the
+                // stream may not exist yet: keep finishing it (a no-op once
+                // finished) until the orchestrator has reported the action.
+                // Yielding only on the main actor keeps the scheduled task
+                // queued behind this handler, so start() fails before it runs.
+                for _ in 0 ..< 10_000 where !sawUnsupported {
+                    firstStream?.finish(throwing: SyncTransportError.unsupportedSyncAction(
+                        action: "X",
+                        syncId: "3",
+                        modelName: TestRecord.modelName,
+                        modelId: "task-1"
+                    ))
+                    await Task.yield()
+                }
+                throw TestSupportError.storageFailure
+            }
+            if fetches == 2 {
+                // The second start's catch-up meets the same action.
+                return try transport.parseDeltaPacket([
+                    "lastSyncId": "3",
+                    "actions": [
+                        [
+                            "syncId": "3",
+                            "modelName": TestRecord.modelName,
+                            "modelId": "task-1",
+                            "action": "X",
+                            "data": ["category": "newer"],
+                        ],
+                    ],
+                ])!
+            }
+            return DeltaPacket(lastSyncId: after, actions: [], hasMore: false)
+        }
+        transport.bootstrapEvents = [
+            .model(
+                modelName: TestRecord.modelName,
+                data: ["id": "task-1", "title": "before", "category": "newer"]
+            ),
+            .metadata(BootstrapMetadata(lastSyncId: "3", subscribedSyncGroups: ["ws-1"])),
+            .end(rowCount: 1),
+        ]
+        // Sleeps return at once but are recorded, so the backoff is visible
+        // without waiting it out.
+        var sleeps: [TimeInterval] = []
+        let runtime = SyncRuntime(
+            now: { Date().timeIntervalSince1970 * 1000.0 },
+            transactionId: { UUID().uuidString },
+            sleep: { seconds in
+                sleeps.append(seconds)
+                await Task.yield()
+            }
+        )
+        let modelStore = SyncModelStore()
+        modelStore.register(TestRecord.self)
+        let outbox = OutboxManager(
+            storage: storage,
+            transport: transport,
+            clientId: "client-a",
+            batchDelay: 0.01,
+            baseRetryDelay: 0.05
+        )
+        let orchestrator = SyncOrchestrator(
+            storage: storage,
+            transport: transport,
+            modelStore: modelStore,
+            outboxManager: outbox,
+            runtime: runtime
+        )
+        orchestrator.resubscribeDelay = 0.05
+        orchestrator.groupChangeRetryDelay = 0.02
+        orchestrator.onEvent = { event in
+            if case let .syncError(error) = event,
+               case SyncTransportError.unsupportedSyncAction = error {
+                sawUnsupported = true
+            }
+        }
+
+        await #expect(throws: TestSupportError.self) {
+            try await orchestrator.start(groups: ["ws-1"])
+        }
+        #expect(sawUnsupported)
+        #expect(transport.bootstrapCount == 0)
+        // Let the stranded task run and exit, as it would before the fix.
+        for _ in 0 ..< 20 { await Task.yield() }
+
+        try await orchestrator.start(groups: ["ws-1"])
+
+        #expect(await waitUntil { transport.bootstrapCount >= 1 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
+        // The failed start's strike was kept: the re-bootstrap waited the
+        // first backoff step instead of starting over at no wait.
+        #expect(sleeps.contains(5))
+        #expect(await waitUntil {
+            modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer"
+        })
+        #expect(await waitUntil { orchestrator.state == .syncing })
+        await orchestrator.stop()
+    }
+
+    /// A re-bootstrap waiting out its backoff is skipped when another
+    /// bootstrap (here a cursor-too-old one) lands at or past the action that
+    /// scheduled it in the meantime: that snapshot already carries it, so a
+    /// second fetch would only download the same rows again.
+    @Test func backoffRebootstrapIsSkippedWhenAnotherBootstrapAlreadyCoveredTheAction() async throws {
+        let storage = MockStorageAdapter()
+        try await storage.setMeta(seededMeta(cursor: "1"))
+        try await storage.put(
+            modelName: TestRecord.modelName,
+            id: "task-1",
+            data: ["id": "task-1", "title": "before", "category": "inbox"]
+        )
+        let transport = MockSyncTransport()
+        var fetches = 0
+        transport.fetchDeltasHandler = { after, _ in
+            fetches += 1
+            if fetches == 1 {
+                return try transport.parseDeltaPacket([
+                    "lastSyncId": "3",
+                    "actions": [
+                        [
+                            "syncId": "3",
+                            "modelName": TestRecord.modelName,
+                            "modelId": "task-1",
+                            "action": "X",
+                            "data": ["category": "newer"],
+                        ],
+                    ],
+                ])!
+            }
+            if fetches == 2 {
+                // The manual restart below finds its cursor too old.
+                throw SyncTransportError.bootstrapRequired
+            }
+            return DeltaPacket(lastSyncId: after, actions: [], hasMore: false)
+        }
+        func snapshot(lastSyncId: SyncId, category: String) -> [BootstrapEvent] {
+            [
+                .model(
+                    modelName: TestRecord.modelName,
+                    data: ["id": "task-1", "title": "before", "category": category]
+                ),
+                .metadata(BootstrapMetadata(lastSyncId: lastSyncId, subscribedSyncGroups: ["ws-1"])),
+                .end(rowCount: 1),
+            ]
+        }
+        transport.bootstrapStreamProvider = {
+            // The first snapshot was taken before the unknown action at 3 was
+            // logged, so a re-check is scheduled on the backoff; the second
+            // (cursor too old) includes it.
+            let events = transport.bootstrapCount == 1
+                ? snapshot(lastSyncId: "2", category: "inbox")
+                : snapshot(lastSyncId: "3", category: "newer")
+            return AsyncThrowingStream { continuation in
+                for event in events { continuation.yield(event) }
+                continuation.finish()
+            }
+        }
+        // The backoff wait blocks until the test opens the gate; other sleeps
+        // return at once.
+        let backoffGate = AsyncGate()
+        var sleeps: [TimeInterval] = []
+        let runtime = SyncRuntime(
+            now: { Date().timeIntervalSince1970 * 1000.0 },
+            transactionId: { UUID().uuidString },
+            sleep: { seconds in
+                sleeps.append(seconds)
+                if seconds >= 5 {
+                    await backoffGate.wait()
+                } else {
+                    await Task.yield()
+                }
+            }
+        )
+        let modelStore = SyncModelStore()
+        modelStore.register(TestRecord.self)
+        let outbox = OutboxManager(
+            storage: storage,
+            transport: transport,
+            clientId: "client-a",
+            batchDelay: 0.01,
+            baseRetryDelay: 0.05
+        )
+        let orchestrator = SyncOrchestrator(
+            storage: storage,
+            transport: transport,
+            modelStore: modelStore,
+            outboxManager: outbox,
+            runtime: runtime
+        )
+        orchestrator.resubscribeDelay = 0.05
+        orchestrator.groupChangeRetryDelay = 0.02
+
+        try await orchestrator.start(groups: ["ws-1"])
+
+        // The first re-bootstrap landed below the action, so a re-check now
+        // waits out the first backoff step.
+        #expect(await waitUntil { transport.bootstrapCount == 1 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "2" })
+        #expect(await waitUntil { await backoffGate.isWaiting })
+        #expect(await waitUntil { orchestrator.state == .syncing })
+
+        // Meanwhile a cursor-too-old bootstrap brings the client past it.
+        await orchestrator.restartSubscription()
+        #expect(await waitUntil { transport.bootstrapCount == 2 })
+        #expect(await waitUntil { await storage.getMeta().lastSyncId == "3" })
+
+        await backoffGate.open()
+        // Give the released task time to run; it must not bootstrap again.
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(transport.bootstrapCount == 2)
+        #expect((await storage.getMeta()).lastSyncId == "3")
+        #expect(modelStore.snapshot(modelName: TestRecord.modelName, id: "task-1")?["category"] as? String == "newer")
+        await orchestrator.stop()
+    }
+
     /// The parser now trusts the wire, so the orchestrator is the layer that
     /// refuses to *apply* a self-contradictory packet: an action beyond the
     /// watermark would be stored under a cursor that skips straight past it.

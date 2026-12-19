@@ -82,7 +82,7 @@ stateDiagram-v2
   syncing --> disconnected: stop()
 ```
 
-**Connecting** opens IndexedDB, reads `schemaHash` and `lastSyncId`, and decides on full or local bootstrap. **Bootstrapping** loads the initial dataset (see [Bootstrap modes](#bootstrap-modes)). **Syncing** applies delta packets, persists to IndexedDB, rebases pending transactions, and advances `lastSyncId`. **Error** captures fatal failures; call `stop()` to return to `disconnected`.
+**Connecting** opens IndexedDB, reads `schemaHash` and `lastSyncId`, and decides on full or local bootstrap. **Bootstrapping** loads the initial dataset (see [Bootstrap modes](#bootstrap-modes)). **Syncing** applies delta packets, persists to IndexedDB, rebases pending transactions, and advances `lastSyncId`. **Error** captures fatal failures; call `stop()` to return to `disconnected`. The client does not restart itself from `error`, and `stop()` clears its internal retry backoff (including the backoff on re-bootstraps forced by actions this client predates). If your app calls `start()` again after an error, back off between attempts itself.
 
 ### Reconnecting and catch-up
 
