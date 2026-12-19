@@ -1,5 +1,16 @@
 # @stratasync/mobx
 
+## 2.6.1
+
+### Patch Changes
+
+- Updated dependencies [052c640]
+- Updated dependencies [604be8f]
+- Updated dependencies [ec3a579]
+- Updated dependencies [10159a7]
+- Updated dependencies [3797d40]
+  - @stratasync/core@2.6.1
+
 ## 2.6.0
 
 ### Patch Changes

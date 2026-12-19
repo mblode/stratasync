@@ -1,5 +1,34 @@
 # @stratasync/client
 
+## 2.6.1
+
+### Patch Changes
+
+- 0851097: Fix three ways a client could stop matching the server:
+  
+  - A write whose send failed at the transport while the socket stayed up now retries on its own, with backoff from 1 to 30 seconds. Before, it waited for the next write, reconnect or restart.
+  - When the server rejects a write, the rollback no longer reverts a field that a later pending write to the same row has since set. That later write takes over the original value, so rolling it back still restores what the server holds.
+  - A failed outbox replay during reconnect no longer stops the delta stream from reopening. Before, the client missed every later server change until the connection changed again.
+- 10159a7: Fix four ways a client could lose or stall on server changes:
+  
+  - A delta packet holding an action type this client predates was dropped by the WebSocket transport, and the next packet moved the cursor past it, so its changes were lost for good. The parser now raises `UnsupportedSyncActionError` (`code: "UNSUPPORTED_SYNC_ACTION"`) for a well-formed action it cannot apply, the transport fails the stream on it, and the client applies none of the packet, keeps its cursor, reports a `syncError` naming the action, and re-bootstraps. Further re-bootstraps back off (see the time-based backoff below).
+  - The outbox reset its retry backoff whenever the server answered, even when the answer left a transaction out, so that transaction was retried every second forever. The backoff now resets only when every transaction in the batch got a result.
+  - A rebase of a pending write's `original` could overwrite the field a rejected earlier write had just handed it, so rejecting the later write restored a value the server never held. The hand-off and the rebase now read and write originals under one lock.
+  - A failed outbox replay after a re-bootstrap stopped the delta stream from reopening. The error is now reported and the stream reopens.
+- 3797d40: Tighten recovery from actions a client predates, and close a rejection race:
+  
+  - The re-bootstrap an unsupported action forces is rate-limited by time. The first runs at once; each further one waits 5 s, doubling to 5 min. Only ten minutes without an unsupported action reset the backoff. An ordinary packet applying in between no longer does, so a newer server that mixes unknown actions into ordinary writes cannot force one snapshot per action.
+  - A rejected transaction now holds the outbox originals lock through its `failed` write, its rollback and its removal. A rebase can no longer patch the stored original of a transaction that is being rolled back from a stale copy, which left the client showing a value the server had overwritten.
+  - The WebSocket transport ignores unsupported actions at or below the subscription's cursor, so a leftover frame no longer forces an extra re-bootstrap. Within a frame or packet, an unsupported action wins over a malformed one wherever each sits (`parseDeltaPacket` included).
+  - Conformance: vectors now pin whether a throwing case is an unsupported action or malformed (`error`), and the `unsupported-action-rebootstraps` scenario pins the re-bootstrap and its backoff. The Swift and Kotlin SDKs implement the same contract instead of reconnecting forever or stopping with an error, and Kotlin skips deltas for unregistered models.
+- Updated dependencies [052c640]
+- Updated dependencies [604be8f]
+- Updated dependencies [ec3a579]
+- Updated dependencies [10159a7]
+- Updated dependencies [3797d40]
+  - @stratasync/core@2.6.1
+  - @stratasync/y-doc@2.6.1
+
 ## 2.6.0
 
 ### Patch Changes
