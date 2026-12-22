@@ -1,0 +1,157 @@
+{
+  "id": "rejected-mutation-keeps-newer-updated-at",
+  "description": "A pending update that survived another client's change to the same row is then rejected. The rollback must land on the row the server holds now, including the updatedAt that change stamped, whether the change arrived while the update was queued or while it was in flight.",
+  "requires": ["bootstrap", "outbox", "rebase", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000,
+    "txIds": ["tx_queued", "tx_in_flight"]
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number",
+        "updatedAt": "number"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Bootstrapped title",
+            "sortOrder": 10,
+            "updatedAt": 1000
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "mutate",
+      "action": "UPDATE",
+      "model": "Task",
+      "modelId": "t1",
+      "payload": {
+        "sortOrder": 20,
+        "updatedAt": 2000
+      }
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "101",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "c_other",
+            "data": {
+              "title": "First remote title",
+              "updatedAt": 3000
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 50
+    },
+    {
+      "op": "rejectMutation",
+      "clientTxId": "tx_queued",
+      "message": "Not allowed"
+    },
+    {
+      "op": "expect",
+      "label": "changed while queued: the rollback keeps the server's title and updatedAt",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "First remote title",
+            "sortOrder": 10,
+            "updatedAt": 3000
+          }
+        }
+      ],
+      "outbox": []
+    },
+    {
+      "op": "mutate",
+      "action": "UPDATE",
+      "model": "Task",
+      "modelId": "t1",
+      "payload": {
+        "sortOrder": 30,
+        "updatedAt": 4000
+      }
+    },
+    {
+      "op": "advanceClock",
+      "ms": 50
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "102",
+        "actions": [
+          {
+            "syncId": "102",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "c_other",
+            "data": {
+              "title": "Second remote title",
+              "updatedAt": 5000
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "rejectMutation",
+      "clientTxId": "tx_in_flight",
+      "message": "Not allowed"
+    },
+    {
+      "op": "expect",
+      "label": "changed while in flight: the rollback keeps the server's title and updatedAt",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Second remote title",
+            "sortOrder": 10,
+            "updatedAt": 5000
+          }
+        }
+      ],
+      "outbox": []
+    }
+  ]
+}

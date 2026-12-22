@@ -675,16 +675,20 @@ public final class SyncEngine {
         _ = try? await stateQueue.run { [self] in
             historyManager.removeByTxId(tx.clientTxId)
             let suppressPrivacyRollback = orchestrator.shouldSuppressPrivacyRollback(tx)
+            // `tx` is the copy that was sent. The stored row's snapshot has
+            // since been rebased over any server change that arrived meanwhile.
+            let stored = await storage.getOutbox().first { $0.clientTxId == tx.clientTxId }
+            let rollback = stored.map(\.original) ?? tx.original
             if tx.action == .insert {
                 modelStore.delete(modelName: tx.modelName, id: tx.modelId)
             } else if !suppressPrivacyRollback {
                 switch tx.action {
                 case .delete:
-                    if let original = tx.original {
+                    if let original = rollback {
                         modelStore.set(modelName: tx.modelName, data: original)
                     }
                 case .update, .archive, .unarchive:
-                    if let original = tx.original {
+                    if let original = rollback {
                         modelStore.update(modelName: tx.modelName, id: tx.modelId, changes: original)
                     }
                 case .insert:

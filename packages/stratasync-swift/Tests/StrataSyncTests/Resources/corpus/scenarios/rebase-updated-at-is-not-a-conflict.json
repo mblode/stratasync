@@ -1,0 +1,167 @@
+{
+  "id": "rebase-updated-at-is-not-a-conflict",
+  "description": "Every write stamps updatedAt, so two clients editing different fields of one row always share it. Sharing only that stamp is not a conflict: the server's title lands and the pending sortOrder stays queued. A later edit to the same real field still conflicts.",
+  "requires": ["bootstrap", "outbox", "rebase", "websocket"],
+  "seed": {
+    "clientId": "c_test",
+    "clock": 1700000000000,
+    "txIds": ["tx_stamped"]
+  },
+  "models": [
+    {
+      "name": "Task",
+      "groupKey": "workspaceId",
+      "fields": {
+        "id": "id",
+        "workspaceId": "id",
+        "title": "string",
+        "sortOrder": "number",
+        "updatedAt": "number"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "op": "respondBootstrap",
+      "lastSyncId": "100",
+      "rows": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "id": "t1",
+            "workspaceId": "w1",
+            "title": "Bootstrapped title",
+            "sortOrder": 10,
+            "updatedAt": 1000
+          }
+        }
+      ]
+    },
+    {
+      "op": "start",
+      "groups": ["w1"]
+    },
+    {
+      "op": "socketOpen"
+    },
+    {
+      "op": "mutate",
+      "action": "UPDATE",
+      "model": "Task",
+      "modelId": "t1",
+      "payload": {
+        "sortOrder": 20,
+        "updatedAt": 2000
+      }
+    },
+    {
+      "op": "expect",
+      "label": "the local field is optimistic and pending",
+      "cursor": "100",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Bootstrapped title",
+            "sortOrder": 20,
+            "updatedAt": 2000
+          }
+        }
+      ],
+      "outbox": [
+        {
+          "clientTxId": "tx_stamped",
+          "action": "UPDATE",
+          "model": "Task",
+          "modelId": "t1",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "101",
+        "actions": [
+          {
+            "syncId": "101",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "c_other",
+            "data": {
+              "title": "Renamed by someone else",
+              "updatedAt": 3000
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "sharing only updatedAt does not conflict: server title, local sortOrder, mutation still pending",
+      "cursor": "101",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Renamed by someone else",
+            "sortOrder": 20,
+            "updatedAt": 2000
+          }
+        }
+      ],
+      "outbox": [
+        {
+          "clientTxId": "tx_stamped",
+          "action": "UPDATE",
+          "model": "Task",
+          "modelId": "t1",
+          "status": "pending"
+        }
+      ]
+    },
+    {
+      "op": "deliverDelta",
+      "packet": {
+        "lastSyncId": "102",
+        "actions": [
+          {
+            "syncId": "102",
+            "modelName": "Task",
+            "modelId": "t1",
+            "action": "U",
+            "clientId": "c_other",
+            "data": {
+              "sortOrder": 30,
+              "updatedAt": 4000
+            }
+          }
+        ]
+      }
+    },
+    {
+      "op": "expect",
+      "label": "a shared real field still conflicts: the server value stands and the mutation is dropped",
+      "cursor": "102",
+      "store": [
+        {
+          "model": "Task",
+          "id": "t1",
+          "fields": {
+            "title": "Renamed by someone else",
+            "sortOrder": 30,
+            "updatedAt": 4000
+          }
+        }
+      ],
+      "outbox": [],
+      "transport": {
+        "mutateCount": 0
+      }
+    }
+  ]
+}

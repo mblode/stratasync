@@ -292,7 +292,10 @@ class SyncEngine(
             outbox = outbox.filterNot { tx ->
                 if (ownTx != null && tx.string("clientTxId") == ownTx) true
                 else if (tx.string("model") != model || tx.string("modelId") != id || action.optionalString("clientId") == clientId) false
-                else code == "D" || code == "I" || tx.string("action") == "DELETE" || tx["payload"]!!.jsonObject.keys.any { it in data.keys }
+                // Every write stamps updatedAt, so two edits to one row always share it. Counting it
+                // would drop the pending edit even when the two touch different fields.
+                else code == "D" || code == "I" || tx.string("action") == "DELETE" ||
+                    tx["payload"]!!.jsonObject.keys.any { it != "updatedAt" && it in data.keys }
             }
             base = apply(base, model, id, code, data)
             if (Wire.compareIds(syncId, nextCursor) > 0) nextCursor = syncId

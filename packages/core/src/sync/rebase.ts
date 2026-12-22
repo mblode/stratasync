@@ -88,6 +88,13 @@ const normalizeAction = (action: string): "I" | "U" | "D" | null => {
   }
 };
 
+/**
+ * Every write stamps `updatedAt`, so two edits to one row always share it.
+ * Counting it would turn any concurrent edit into a conflict and drop the
+ * pending one, even when the edits touch different fields.
+ */
+const isStampField = (field: string): boolean => field === "updatedAt";
+
 const getLocalConflictFields = (tx: Transaction): string[] => {
   if (tx.action === "A" || tx.action === "V") {
     return ["archivedAt"];
@@ -156,7 +163,9 @@ const detectConflict = (
     if (options.fieldLevelConflicts) {
       const localFields = getLocalConflictFields(tx);
       const serverFields = getServerConflictFields(action);
-      const overlap = localFields.some((f) => serverFields.includes(f));
+      const overlap = localFields.some(
+        (f) => !isStampField(f) && serverFields.includes(f)
+      );
       if (!overlap) {
         // No overlapping fields, can merge
         return null;

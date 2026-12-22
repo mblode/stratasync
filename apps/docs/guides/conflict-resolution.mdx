@@ -43,6 +43,8 @@ Server delta arrives:   { title: "Draft",  status: "closed" }  <- another user c
 
 With field-level conflict detection enabled (the default), `title` has a pending client change but no server change, so no conflict. `status` has a server change but no pending client change, so no conflict. Both changes merge to `{ title: "Final", status: "closed" }`.
 
+`updatedAt` never counts as a shared field. Every write stamps it, so counting it would make any two edits to one row conflict.
+
 ## Conflict types
 
 Four conflict types:
