@@ -1,5 +1,11 @@
 # stratasync
 
+## 2.6.1
+
+### Patch Changes
+
+- 0760a3e: Keep an existing `api/.env` when `init --force` runs over a scaffold.
+
 ## 2.6.0
 
 ## 2.5.7

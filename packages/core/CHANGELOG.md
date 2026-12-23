@@ -1,5 +1,43 @@
 # @stratasync/core
 
+## 2.6.1
+
+### Patch Changes
+
+- 052c640: Close gaps in how clients recover from an action they predate:
+  
+  - A group change wins over an unsupported action in the same packet. `parseDeltaPacket` (and with it the GraphQL transport's WebSocket and HTTP catch-up paths) used to fail the whole packet on the unknown action, so the client never saw the group change beside it: no quarantine, and rows the user may have lost access to stayed visible until a backed-off re-bootstrap. A packet that holds a group change (`G` or `S`) and no malformed action now decodes without the unsupported actions. The client then hides cached rows and re-bootstraps at once, and the snapshot carries the unknown actions' effect as rows. The Swift and Kotlin SDKs apply the same rule.
+  - Swift: a failed unsupported-action re-bootstrap is retried on the same backoff (5 s, doubling to 5 min). Before, the client sat in `.error` with its stream closed and stayed stale. A second sighting of an unknown action while that re-bootstrap is running (on the live stream and on catch-up, say) no longer counts as a second strike.
+  - Kotlin: a failed unsupported-action re-bootstrap is retried on the backoff instead of stopping the engine, and a group change no longer resets the backoff. Only `stop()` or ten quiet minutes reset it.
+  - Kotlin: a group-change re-bootstrap that fails (on the network, say) is retried after 5 s, as the TypeScript and Swift clients do, with cached rows still hidden. Before, it stopped the engine for good. `stop()` cancels the pending retry; the quarantine stays durable, so the next `start` still owes the re-bootstrap. An authentication failure still stops the engine.
+  - Conformance: new scenarios `group-change-beside-unsupported-action-quarantines`, `unsupported-action-at-or-below-cursor-is-stale` and `unsupported-action-retries-a-failed-rebootstrap`, and `parseDeltaPacket` vectors for a group change beside an unsupported action. Scenario actions may now be `G` or `S`.
+- 604be8f: Bring the native SDKs' unsupported-action handling in line with the TypeScript client:
+  
+  - Kotlin: an engine stopped by an error now forgets the unsupported-action backoff, as `stop()` does. Before, an app that called `start()` again after an error (without `stop()`) found its first unknown action waiting on a backoff left over from the failed run. The TypeScript client only begins a new run after `reset()`, which clears the backoff. A group change still keeps it.
+  - Kotlin: when a packet carries no `lastSyncId`, the watermark derived for it no longer counts an unknown action the decoder set aside. `Wire.packet`, `parseDeltaPacket` and the Swift decoder already derived it from the decoded actions only.
+  - Swift: the unknown action that triggers a re-bootstrap now counts as seen, like any seen while one is owed. A snapshot that started before that action and lands below it re-bootstraps again (on the backoff) instead of leaving the cursor below the action. A failed re-bootstrap's retry carries it too.
+  - Conformance: a `parseDeltaPacket` vector pins that a dropped unsupported action does not count toward a derived watermark.
+  - CI now builds the Lean models in `verification/lean` and fails on any `sorry`.
+- ec3a579: Swift unsupported-action re-bootstrap fixes:
+  
+  - A `start()` that failed after scheduling an unsupported-action re-bootstrap left the task's handle set (the task exited because the client was no longer running), and could leave a begun re-bootstrap marked as owed. The next `start()` then met the action again but never re-bootstrapped, so the cursor stayed below it until `stop()`. A failed start now cancels that re-bootstrap and hands it to the next `start()`, which runs it if the cursor is still below the action. The backoff strikes are kept.
+  - A re-bootstrap whose backoff wait ends after another bootstrap (a cursor-too-old or group-change one) has already moved the cursor to or past the unknown action is skipped, rather than fetching the same snapshot again.
+  - Docs: the Kotlin README, the Swift README and the sync-protocol page say that restarting after an error is the host's job, including the backoff between attempts.
+  - CI pins elan to a tagged release and checks the Lean models with `#print axioms` (only `propext`, `Classical.choice` and `Quot.sound` are allowed) in place of a word search of the sources.
+- 10159a7: Fix four ways a client could lose or stall on server changes:
+  
+  - A delta packet holding an action type this client predates was dropped by the WebSocket transport, and the next packet moved the cursor past it, so its changes were lost for good. The parser now raises `UnsupportedSyncActionError` (`code: "UNSUPPORTED_SYNC_ACTION"`) for a well-formed action it cannot apply, the transport fails the stream on it, and the client applies none of the packet, keeps its cursor, reports a `syncError` naming the action, and re-bootstraps. Further re-bootstraps back off (see the time-based backoff below).
+  - The outbox reset its retry backoff whenever the server answered, even when the answer left a transaction out, so that transaction was retried every second forever. The backoff now resets only when every transaction in the batch got a result.
+  - A rebase of a pending write's `original` could overwrite the field a rejected earlier write had just handed it, so rejecting the later write restored a value the server never held. The hand-off and the rebase now read and write originals under one lock.
+  - A failed outbox replay after a re-bootstrap stopped the delta stream from reopening. The error is now reported and the stream reopens.
+- 3797d40: Tighten recovery from actions a client predates, and close a rejection race:
+  
+  - The re-bootstrap an unsupported action forces is rate-limited by time. The first runs at once; each further one waits 5 s, doubling to 5 min. Only ten minutes without an unsupported action reset the backoff. An ordinary packet applying in between no longer does, so a newer server that mixes unknown actions into ordinary writes cannot force one snapshot per action.
+  - A rejected transaction now holds the outbox originals lock through its `failed` write, its rollback and its removal. A rebase can no longer patch the stored original of a transaction that is being rolled back from a stale copy, which left the client showing a value the server had overwritten.
+  - The WebSocket transport ignores unsupported actions at or below the subscription's cursor, so a leftover frame no longer forces an extra re-bootstrap. Within a frame or packet, an unsupported action wins over a malformed one wherever each sits (`parseDeltaPacket` included).
+  - Conformance: vectors now pin whether a throwing case is an unsupported action or malformed (`error`), and the `unsupported-action-rebootstraps` scenario pins the re-bootstrap and its backoff. The Swift and Kotlin SDKs implement the same contract instead of reconnecting forever or stopping with an error, and Kotlin skips deltas for unregistered models.
+- 3920652: Keep a pending edit when another client changed different fields of the same row. Both writes stamp `updatedAt`, and rebase counted that as a shared field, so the pending edit was dropped as a conflict. Two edits to the same field still conflict. The Swift and Kotlin SDKs follow the same rule.
+
 ## 2.6.0
 
 ## 2.5.7
