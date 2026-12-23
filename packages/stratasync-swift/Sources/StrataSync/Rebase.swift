@@ -95,7 +95,36 @@ func rebaseTransactions(
     return result
 }
 
+/// The rollback snapshots of pending updates, with the server's values for the
+/// fields each one tracks folded in, keyed by `clientTxId`. Without this, a kept
+/// update that is later rejected would put back the `updatedAt` it was applied
+/// over. Only changed snapshots are returned.
+func rebaseOriginals(pending: [Transaction], serverActions: [SyncAction]) -> [String: [String: Any]] {
+    var patches: [String: [String: Any]] = [:]
+    for tx in pending where normalizeActionForRebase(tx.action.rawValue) == "U" {
+        guard var original = tx.original else { continue }
+        var changed = false
+        for action in serverActions
+        where action.modelName == tx.modelName && action.modelId == tx.modelId
+            && action.clientTxId != tx.clientTxId
+            && ["I", "U"].contains(normalizeActionForRebase(action.action.rawValue)) {
+            for field in tx.payload.keys {
+                guard let value = action.data[field] else { continue }
+                original[field] = value
+                changed = true
+            }
+        }
+        if changed { patches[tx.clientTxId] = original }
+    }
+    return patches
+}
+
 // MARK: - Conflict Detection
+
+/// Every write stamps `updatedAt`, so two edits to one row always share it.
+/// Counting it would turn any concurrent edit into a conflict and drop the
+/// pending one, even when the edits touch different fields.
+private let stampFields: Set<String> = ["updatedAt"]
 
 private func detectConflict(
     tx: Transaction,
@@ -119,7 +148,7 @@ private func detectConflict(
     } else if normalizedLocal == "U" && normalizedServer == "U" {
         // Check for field-level conflicts
         if fieldLevelConflicts {
-            let localFields = Set(tx.payload.keys)
+            let localFields = Set(tx.payload.keys).subtracting(stampFields)
             let serverFields = Set(action.data.keys)
             let hasOverlap = !localFields.isDisjoint(with: serverFields)
             if !hasOverlap {

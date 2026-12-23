@@ -1185,6 +1185,10 @@ final class SyncOrchestrator {
             onConflict?(conflict.localTransaction)
         }
 
+        for (clientTxId, original) in rebaseOriginals(pending: rebaseResult.pending, serverActions: newActions) {
+            try? await storage.updateOutboxTransaction(clientTxId: clientTxId) { $0.original = original }
+        }
+
         updateIdentityMaps(
             newActions: newActions,
             ownClientTxIds: ownClientTxIds,

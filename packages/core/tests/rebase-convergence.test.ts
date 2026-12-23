@@ -157,3 +157,26 @@ test("an own echo after a conflicting foreign action confirms the tx", () => {
   assert.deepEqual(result.conflicts, []);
   assert.deepEqual(result.pending, []);
 });
+
+test("a kept edit that is rejected rolls back to the server's updatedAt", () => {
+  const tx = createUpdateTransaction(
+    "client-1",
+    "Task",
+    "task-1",
+    { priority: 2, updatedAt: 2000 },
+    { priority: 1, updatedAt: 1000 }
+  );
+  const action = foreignUpdate("20", { title: "Theirs", updatedAt: 3000 });
+  const server = { priority: 1, title: "Theirs", updatedAt: 3000 };
+
+  const { conflicts, pending } = rebaseTransactions([tx], [action], {
+    clientId: "client-1",
+    defaultResolution: "server-wins",
+    fieldLevelConflicts: true,
+  });
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(pending, [tx]);
+
+  rebasePacket([tx], [action]);
+  assert.deepEqual(rollBack({ ...server, ...tx.payload }, tx), server);
+});
