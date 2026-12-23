@@ -1,5 +1,20 @@
 # @stratasync/next
 
+## 2.6.1
+
+### Patch Changes
+
+- Updated dependencies [0851097]
+- Updated dependencies [052c640]
+- Updated dependencies [604be8f]
+- Updated dependencies [ec3a579]
+- Updated dependencies [10159a7]
+- Updated dependencies [3797d40]
+- Updated dependencies [3920652]
+  - @stratasync/client@2.6.1
+  - @stratasync/core@2.6.1
+  - @stratasync/react@2.6.1
+
 ## 2.6.0
 
 ### Patch Changes
