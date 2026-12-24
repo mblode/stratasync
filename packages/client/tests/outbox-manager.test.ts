@@ -550,6 +550,46 @@ describe(OutboxManager, () => {
     expect(outbox[0]?.syncIdNeededForCompletion).toBe("7");
   });
 
+  it("does not send a row twice when a replay reads it before its write returns", async () => {
+    const written = createDeferred<null>();
+    class SlowWriteStorage extends InMemoryStorage {
+      override async addToOutbox(tx: Transaction): Promise<void> {
+        await super.addToOutbox(tx);
+        await written.promise;
+      }
+    }
+    const storage = new SlowWriteStorage();
+    const sent: string[] = [];
+    const manager = new OutboxManager({
+      clientId: "client-1",
+      maxBatchSize: 1,
+      storage,
+      transport: new TestTransport((batch) => {
+        sent.push(...batch.transactions.map((tx) => tx.modelId));
+        return Promise.resolve({
+          lastSyncId: "5",
+          results: batch.transactions.map((tx) => ({
+            clientTxId: tx.clientTxId,
+            success: true,
+            syncId: "5",
+          })),
+          success: true,
+        });
+      }),
+    });
+
+    const insert = manager.insert("Task", "task-1", { id: "task-1" });
+    await vi.waitFor(async () => {
+      expect(await storage.getOutbox()).toHaveLength(1);
+    });
+    await manager.processPendingTransactions();
+    written.resolve(null);
+    await insert;
+    await manager.flush();
+
+    expect(sent).toEqual(["task-1"]);
+  });
+
   it("drops only the invalid transaction from a rejected REST batch", async () => {
     const storage = new InMemoryStorage();
     let invalidClientTxId = "";
