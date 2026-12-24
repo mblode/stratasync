@@ -107,9 +107,10 @@ export class OutboxManager {
 
   /**
    * clientTxIds an in-memory sender owns: being written to storage, waiting in
-   * `pendingBatch`, or dispatched and not yet settled. A drain of the persisted outbox must not
-   * resend these (or reset their "sent" state), or the server receives them
-   * twice and the second send regresses an acked transaction to "sent".
+   * `pendingBatch`, or dispatched and not yet settled. A drain of the persisted
+   * outbox must not resend these (or reset their "sent" state), or the server
+   * receives them twice and the second send regresses an acked transaction to
+   * "sent".
    */
   private readonly claimedTxIds = new Set<string>();
 
