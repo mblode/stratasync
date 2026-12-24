@@ -240,6 +240,122 @@ struct OutboxAccountResetTests {
         #expect(sentInAccountB == ["b-0"])
         await engine.stop()
     }
+
+    /// A full batch queues its flush task, so a replay called in the same turn
+    /// runs before that flush has started.
+    @Test func replayInTheSameTurnAsAFlushSendsEachRowOnce() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = SQLiteStorage(dbName: "outbox", directory: directory)
+        try await storage.open()
+        let transport = MockSyncTransport()
+        let send = HeldSend()
+        transport.mutateHandler = { batch in
+            await send.waitIfHeld()
+            return MutateResult(
+                success: false,
+                lastSyncId: "1",
+                results: batch.transactions.map {
+                    TransactionResult(clientTxId: $0.clientTxId, success: false, syncId: nil, error: "refused")
+                }
+            )
+        }
+        let outbox = OutboxManager(storage: storage, transport: transport, clientId: "client-a", maxBatchSize: 1)
+        var rejected: [String] = []
+        outbox.onTransactionRejected = { rejected.append($0.modelId) }
+        defer { send.release() }
+
+        send.hold()
+        _ = try await outbox.insert(modelName: TestRecord.modelName, modelId: "row-0", data: ["id": "row-0"])
+        try await outbox.processPendingTransactions()
+        #expect(await waitUntil { send.heldCount > 0 })
+        try await Task.sleep(for: .milliseconds(100))
+        send.release()
+        #expect(await waitUntil { !rejected.isEmpty })
+        try await Task.sleep(for: .milliseconds(100))
+
+        #expect(transport.mutateBatches.count == 1)
+        #expect(rejected == ["row-0"])
+        await outbox.resetForAccountBoundary()
+        try await storage.close()
+    }
+
+    @Test func resetLeavesTheNextSessionsInFlightRowSent() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = HookedStorage(SQLiteStorage(dbName: "outbox", directory: directory))
+        try await storage.open()
+        let transport = MockSyncTransport()
+        let send = HeldSend()
+        transport.mutateHandler = { batch in
+            await send.waitIfHeld()
+            return acknowledged(batch)
+        }
+        let outbox = OutboxManager(storage: storage, transport: transport, clientId: "client-a", maxBatchSize: 1)
+        let pause = PauseGate()
+        defer {
+            pause.resumeAll()
+            send.release()
+        }
+
+        // Hold the reset just before it reads the rows it has to park.
+        storage.beforeGetOutbox = {
+            storage.beforeGetOutbox = nil
+            await pause.wait()
+        }
+        var reset = false
+        Task { @MainActor in
+            await outbox.resetForAccountBoundary()
+            reset = true
+        }
+        #expect(await waitUntil { pause.waitingCount == 1 })
+
+        send.hold()
+        _ = try await outbox.insert(modelName: TestRecord.modelName, modelId: "row-next", data: ["id": "row-next"])
+        try await Task.sleep(for: .milliseconds(100))
+        pause.resumeAll()
+        #expect(await waitUntil { reset })
+        #expect(await waitUntil { send.heldCount == 1 })
+        try await Task.sleep(for: .milliseconds(100))
+
+        #expect(await storage.getOutbox().map(\.state) == [.sent])
+        send.release()
+        #expect(await waitUntil { await storage.getOutbox().map(\.state) == [.awaitingSync] })
+        #expect(transport.mutateBatches.count == 1)
+        await outbox.resetForAccountBoundary()
+        try await storage.close()
+    }
+
+    /// An adapter may run a write after writes that were asked for later. The
+    /// abandoned send's `.sent` mark must not land on top of the reset.
+    @Test func abandonedSentMarkThatRunsAfterTheResetLeavesTheRowQueued() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = HookedStorage(SQLiteStorage(dbName: "outbox", directory: directory))
+        try await storage.open()
+        let transport = MockSyncTransport()
+        transport.mutateHandler = { acknowledged($0) }
+        let outbox = OutboxManager(storage: storage, transport: transport, clientId: "client-a", maxBatchSize: 1)
+        let pause = PauseGate()
+        defer { pause.resumeAll() }
+
+        var markedSent = false
+        storage.beforeUpdateOutbox = {
+            storage.beforeUpdateOutbox = nil
+            await pause.wait()
+        }
+        storage.afterUpdateOutbox = { markedSent = true }
+        _ = try await outbox.insert(modelName: TestRecord.modelName, modelId: "row-0", data: ["id": "row-0"])
+        #expect(await waitUntil { pause.waitingCount == 1 })
+
+        await outbox.resetForAccountBoundary()
+        pause.resumeAll()
+        #expect(await waitUntil { markedSent })
+
+        #expect(await storage.getOutbox().map(\.state) == [.queued])
+        #expect(transport.mutateBatches.isEmpty)
+        try await storage.close()
+    }
 }
 
 private func acknowledged(_ batch: TransactionBatch) -> MutateResult {
@@ -379,11 +495,13 @@ private final class PauseGate {
     }
 }
 
-/// SQLite storage with a main-actor hook before each outbox row update, so a
-/// test can pause an abandoned send at a chosen await.
+/// SQLite storage with main-actor hooks around outbox reads and row updates,
+/// so a test can pause a send or a reset at a chosen await.
 private final class HookedStorage: AccountScopedStorageAdapter, @unchecked Sendable {
     private let base: SQLiteStorage
     @MainActor var beforeUpdateOutbox: (() async -> Void)?
+    @MainActor var afterUpdateOutbox: (() -> Void)?
+    @MainActor var beforeGetOutbox: (() async -> Void)?
 
     init(_ base: SQLiteStorage) {
         self.base = base
@@ -399,12 +517,16 @@ private final class HookedStorage: AccountScopedStorageAdapter, @unchecked Senda
     func writeBatch(_ ops: [BatchOperation]) async throws { try await base.writeBatch(ops) }
     func getMeta() async -> StorageMeta { await base.getMeta() }
     func setMeta(_ meta: StorageMeta) async throws { try await base.setMeta(meta) }
-    func getOutbox() async -> [Transaction] { await base.getOutbox() }
+    func getOutbox() async -> [Transaction] {
+        if let hook = await MainActor.run(body: { self.beforeGetOutbox }) { await hook() }
+        return await base.getOutbox()
+    }
     func addToOutbox(_ tx: Transaction) async throws { try await base.addToOutbox(tx) }
     func removeFromOutbox(clientTxId: String) async throws { try await base.removeFromOutbox(clientTxId: clientTxId) }
     func updateOutboxTransaction(clientTxId: String, updates: (inout Transaction) -> Void) async throws {
         if let hook = await MainActor.run(body: { self.beforeUpdateOutbox }) { await hook() }
         try await base.updateOutboxTransaction(clientTxId: clientTxId, updates: updates)
+        await MainActor.run { self.afterUpdateOutbox?() }
     }
     func replaceSnapshot(records: [StoredModelRecord], meta: StorageMeta) async throws { try await base.replaceSnapshot(records: records, meta: meta) }
     func clear(preserveOutbox: Bool) async throws { try await base.clear(preserveOutbox: preserveOutbox) }
