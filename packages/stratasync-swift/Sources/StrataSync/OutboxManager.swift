@@ -18,7 +18,13 @@ final class OutboxManager {
     private var pendingBatch: [Transaction] = []
     private var batchTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    /// The flush slot. Its holder alone may move rows into or out of `.sent`:
+    /// a flush, a replay, or a reset parking the abandoned session's rows.
     private var isFlushing = false
+    /// Rows whose outbox write has not returned, so are not yet in
+    /// `pendingBatch`. A replay can already read them.
+    private var writingTxIds: Set<String> = []
+    private var session = OutboxSession()
     private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     private var isProcessingPending = false
     private var processWaiters: [CheckedContinuation<Void, Never>] = []
@@ -103,6 +109,8 @@ final class OutboxManager {
 
     private func queueTransaction(_ tx: Transaction) async throws {
         let version = lifecycleVersion
+        writingTxIds.insert(tx.clientTxId)
+        defer { writingTxIds.remove(tx.clientTxId) }
         // Persist to storage
         try await storage.addToOutbox(tx)
         // A reset during the write abandoned this session. The durable row
@@ -123,6 +131,7 @@ final class OutboxManager {
         // If batch is full, send immediately
         if pendingBatch.count >= maxBatchSize {
             batchTask = Task {
+                guard !Task.isCancelled else { return }
                 await flushBatch()
             }
             return
@@ -170,8 +179,7 @@ final class OutboxManager {
             // after a transport failure (that requeues into pendingBatch and
             // would infinite-loop). `scheduleRetry` owns failure follow-up.
             let shouldFollowUp = !pendingBatch.isEmpty && consecutiveSendFailures == 0
-            isFlushing = false
-            resumeFlushWaiters()
+            releaseFlushSlot()
             if shouldFollowUp {
                 scheduleBatchSend()
             }
@@ -183,6 +191,22 @@ final class OutboxManager {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             flushWaiters.append(continuation)
         }
+    }
+
+    /// Waits for the flush slot and takes it. False when a reset ended the
+    /// session first.
+    private func claimFlushSlot(lifecycleVersion version: Int) async -> Bool {
+        while isFlushing, lifecycleVersion == version {
+            await waitForInflightFlush()
+        }
+        guard lifecycleVersion == version else { return false }
+        isFlushing = true
+        return true
+    }
+
+    private func releaseFlushSlot() {
+        isFlushing = false
+        resumeFlushWaiters()
     }
 
     private func resumeFlushWaiters() {
@@ -217,11 +241,13 @@ final class OutboxManager {
         guard lifecycleVersion == version else { return true }
 
         // Mark all as sent
+        let session = session
         for tx in batch {
             guard lifecycleVersion == version else { return true }
             try? await storage.updateOutboxTransaction(clientTxId: tx.clientTxId) { t in
+                // The adapter may run this after a reset has parked the row.
                 // Never regress a completed ack if a raced writer already moved on.
-                guard t.state == .queued || t.state == .sent else { return }
+                guard !session.hasEnded, t.state == .queued || t.state == .sent else { return }
                 t.state = .sent
             }
         }
@@ -435,13 +461,13 @@ final class OutboxManager {
     }
 
     private func doProcessPendingTransactions(lifecycleVersion version: Int) async {
-        // Cancel a delayed flush; wait for any in-flight send to finish so we
-        // never snapshot `.sent` mid-mutate and clobber a just-written
-        // `awaitingSync` (TS `flushPendingBatchNow` + `waitForInflightSends`).
+        // Cancel a delayed flush, then take the flush slot: no send may be in
+        // flight or start while this reads the outbox and rewrites `.sent`
+        // rows, or it snapshots `.sent` mid-mutate and sends the row twice (TS
+        // `flushPendingBatchNow` + one job on the send queue).
         batchTask?.cancel()
         batchTask = nil
-        await waitForInflightFlush()
-        guard lifecycleVersion == version else { return }
+        guard await claimFlushSlot(lifecycleVersion: version) else { return }
 
         let outbox = await storage.getOutbox()
         guard lifecycleVersion == version else { return }
@@ -459,25 +485,23 @@ final class OutboxManager {
 
         let pending = (await storage.getOutbox()).filter { $0.state == .queued }
         guard lifecycleVersion == version else { return }
-        guard !pending.isEmpty else {
-            let pendingCount = await getPendingCount()
-            guard lifecycleVersion == version else { return }
-            await onPendingCountChange?(pendingCount)
-            return
-        }
 
-        // Add to pending batch (skipping anything already queued in memory)
-        // and trigger send. Connectivity just (re)appeared, so reset backoff.
-        // Schedule asynchronously (don't await the new flush) so account-boundary
-        // / reconnect callers aren't blocked on the next network round-trip.
-        let inMemoryTxIds = Set(pendingBatch.map(\.clientTxId))
-        pendingBatch.append(contentsOf: pending.filter { !inMemoryTxIds.contains($0.clientTxId) })
-        consecutiveSendFailures = 0
-        retryTask?.cancel()
-        retryTask = nil
-        // Reconnect is already a batching boundary: flush immediately rather
-        // than requiring another timer tick before durable queued work replays.
-        batchTask = Task { [weak self] in await self?.flushBatch() }
+        if !pending.isEmpty {
+            // Add to pending batch (skipping anything this session already
+            // holds) and trigger send. Connectivity just (re)appeared, so reset
+            // backoff. Schedule asynchronously (don't await the new flush) so
+            // account-boundary / reconnect callers aren't blocked on the next
+            // network round-trip.
+            let inMemoryTxIds = Set(pendingBatch.map(\.clientTxId)).union(writingTxIds)
+            pendingBatch.append(contentsOf: pending.filter { !inMemoryTxIds.contains($0.clientTxId) })
+            consecutiveSendFailures = 0
+            retryTask?.cancel()
+            retryTask = nil
+            // Reconnect is already a batching boundary: flush immediately rather
+            // than requiring another timer tick before durable queued work replays.
+            batchTask = Task { [weak self] in await self?.flushBatch() }
+        }
+        releaseFlushSlot()
 
         let pendingCount = await getPendingCount()
         guard lifecycleVersion == version else { return }
@@ -514,13 +538,18 @@ final class OutboxManager {
     /// outbox for its next `processPendingTransactions`.
     func resetForAccountBoundary() async {
         lifecycleVersion += 1
+        session.end()
+        session = OutboxSession()
+        writingTxIds.removeAll()
 
         batchTask?.cancel()
         batchTask = nil
         retryTask?.cancel()
         retryTask = nil
-        isFlushing = false
         resumeFlushWaiters()
+        // Hold the flush slot while parking below: the next session's sends
+        // mark rows `.sent` too, so they wait until that is done.
+        isFlushing = true
         isProcessingPending = false
         let processWaitersPending = processWaiters
         processWaiters.removeAll()
@@ -540,12 +569,25 @@ final class OutboxManager {
                 t.state = .queued
             }
         }
+        guard lifecycleVersion == version else { return }
+        releaseFlushSlot()
     }
 
     func clear() async throws {
         await resetForAccountBoundary()
         // Storage clear is handled by the caller.
     }
+}
+
+/// Ended by an account-boundary reset. An outbox update reads it when the
+/// storage adapter runs it, which may be off the main actor.
+private final class OutboxSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ended = false
+
+    var hasEnded: Bool { lock.withLock { ended } }
+
+    func end() { lock.withLock { ended = true } }
 }
 
 enum OutboxManagerError: Error, LocalizedError {
