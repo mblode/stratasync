@@ -18,6 +18,9 @@ final class OutboxManager {
     private var pendingBatch: [Transaction] = []
     private var batchTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    /// The running send. Its own task, so that cancelling a timer above never
+    /// cancels it. Only a reset does.
+    private var sendTask: Task<Void, Never>?
     /// The flush slot. Its holder alone may move rows into or out of `.sent`:
     /// a flush, a replay, or a reset parking the abandoned session's rows.
     private var isFlushing = false
@@ -168,7 +171,9 @@ final class OutboxManager {
 
         isFlushing = true
         let version = lifecycleVersion
-        await drainPendingBatch(lifecycleVersion: version)
+        let send = Task { await drainPendingBatch(lifecycleVersion: version) }
+        sendTask = send
+        await send.value
 
         // Only the flush generation that still owns the flag should clear it.
         // Account-boundary reset may have already cleared `isFlushing` and
@@ -546,6 +551,8 @@ final class OutboxManager {
         batchTask = nil
         retryTask?.cancel()
         retryTask = nil
+        sendTask?.cancel()
+        sendTask = nil
         resumeFlushWaiters()
         // Hold the flush slot while parking below: the next session's sends
         // mark rows `.sent` too, so they wait until that is done.
