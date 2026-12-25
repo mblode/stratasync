@@ -1,5 +1,13 @@
 # @stratasync/storage-idb
 
+## 2.6.2
+
+### Patch Changes
+
+- Updated dependencies [5ac154c]
+  - @stratasync/client@2.6.2
+  - @stratasync/core@2.6.2
+
 ## 2.6.1
 
 ### Patch Changes
