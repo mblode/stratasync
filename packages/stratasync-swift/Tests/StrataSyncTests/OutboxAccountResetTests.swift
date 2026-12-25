@@ -131,12 +131,15 @@ struct OutboxAccountResetTests {
             await send.waitIfHeld()
             return acknowledged(batch)
         }
-        let outbox = OutboxManager(storage: storage, transport: transport, clientId: "client-a")
+        let outbox = OutboxManager(storage: storage, transport: transport, clientId: "client-a", batchDelay: 10)
         defer { send.release() }
 
         send.hold()
         for index in 0 ..< rowCount - 1 {
             _ = try await outbox.insert(modelName: TestRecord.modelName, modelId: "row-\(index)", data: ["id": "row-\(index)"])
+        }
+        if rowCount > 100 {
+            #expect(await waitUntil { send.heldCount == 1 })
         }
         let sentBefore = transport.mutateBatches.count
 
