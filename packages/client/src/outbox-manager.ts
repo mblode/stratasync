@@ -106,10 +106,11 @@ export class OutboxManager {
   private lifecycleVersion = 0;
 
   /**
-   * clientTxIds an in-memory sender owns: waiting in `pendingBatch`, or
-   * dispatched and not yet settled. A drain of the persisted outbox must not
-   * resend these (or reset their "sent" state), or the server receives them
-   * twice and the second send regresses an acked transaction to "sent".
+   * clientTxIds an in-memory sender owns: being written to storage, waiting in
+   * `pendingBatch`, or dispatched and not yet settled. A drain of the persisted
+   * outbox must not resend these (or reset their "sent" state), or the server
+   * receives them twice and the second send regresses an acked transaction to
+   * "sent".
    */
   private readonly claimedTxIds = new Set<string>();
 
@@ -292,9 +293,15 @@ export class OutboxManager {
     this.localClientTxIds.add(tx.clientTxId);
     tx.batchIndex = this.nextBatchIndex;
     this.nextBatchIndex += 1;
-    // Persist to storage first
-    await this.storage.addToOutbox(tx);
+    // Persist to storage first. Claim before the write: a replay can read the
+    // row before the write returns.
     this.claimedTxIds.add(tx.clientTxId);
+    try {
+      await this.storage.addToOutbox(tx);
+    } catch (error) {
+      this.claimedTxIds.delete(tx.clientTxId);
+      throw error;
+    }
     this.onTransactionStateChange?.(tx);
 
     if (this.batchMutations) {
