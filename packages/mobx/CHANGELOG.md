@@ -1,5 +1,11 @@
 # @stratasync/mobx
 
+## 2.6.2
+
+### Patch Changes
+
+- @stratasync/core@2.6.2
+
 ## 2.6.1
 
 ### Patch Changes

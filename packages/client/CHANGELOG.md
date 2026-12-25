@@ -1,5 +1,13 @@
 # @stratasync/client
 
+## 2.6.2
+
+### Patch Changes
+
+- 5ac154c: Don't send a row twice when an outbox replay reads it before its storage write returns.
+- @stratasync/core@2.6.2
+  - @stratasync/y-doc@2.6.2
+
 ## 2.6.1
 
 ### Patch Changes
